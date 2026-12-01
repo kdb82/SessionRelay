@@ -13,7 +13,7 @@ Read both before changing anything. When code and plan disagree, raise it instea
 
 ## How work happens here
 
-Kaden implements each file by hand, one plan task at a time, and asks for explanations of unfamiliar code. Do not implement a whole task or several files unprompted. Explain, review, and write only the piece asked for. Follow the plan's test-first order: failing test, then code, then passing test.
+Claude implements the plan one task at a time. After any substantial code is written, stop and explain what the code does and what it changes, then wait before starting the next task. Follow the plan's test-first order: failing test, then code, then passing test.
 
 ## What this builds
 

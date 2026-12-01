@@ -1,6 +1,6 @@
 # Session Relay Implementation Plan
 
-> **How this plan is used:** Kaden implements each file by hand, one task at a time, with an AI explaining code on request. Tasks give the file, its interface, the values the spec pins and the tests that prove it. They do not give function bodies. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **How this plan is used:** Claude implements the tasks in order. After any substantial code is written, the implementer stops and explains what the code does and what it changes before continuing. Tasks give the file, its interface, the values the spec pins and the tests that prove it, not function bodies. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Capture a Claude Code or Codex session, distill it into a verified handoff with no secrets in it, store it in a shared service, and let any MCP-capable agent search and read it.
 
@@ -128,7 +128,6 @@ Failure modes the spec implies but doesn't spell out. Each has a test in the tas
 # common/events.py
 EventKind = Literal["user_message", "assistant_message", "reasoning",
                     "tool_call", "tool_result", "file_edit"]
-Tool = Literal["claude_code", "codex"]
 
 class Event(BaseModel):
     id: str                    # "e0001", "e0002", ...
@@ -149,6 +148,7 @@ def estimate_tokens(text: str) -> int   # len(text) // 3
 
 # common/models.py
 SCHEMA_VERSION = 1
+Tool = Literal["claude_code", "codex"]   # lives here, not in events.py: events.py imports models.py
 ClaimKind = Literal["decision", "dead_end", "finding"]
 # Decision, DeadEnd, Finding, OpenTask, FileTouched, CommandRun, Handoff: exactly as §6
 class RepoInfo(BaseModel):   remote: str | None; branch: str | None; commit: str | None; captured_at: datetime
@@ -170,7 +170,7 @@ class SearchResult(BaseModel):
 def claim_key(kind: ClaimKind, index: int) -> str   # "decision:0", "dead_end:2", "finding:1"
 ```
 
-- [ ] **Step 1:** Run `git init`. Run `uv init --package --name relay` and arrange the `src/relay/` layout above. Add dependencies: `pydantic`, `mcp`, `httpx`, `fastapi`, `uvicorn`, `psycopg[binary]`, `pgvector`, `openai`, `anthropic`. Add dev dependency `pytest`. Set `requires-python = ">=3.12"`.
+- [x] **Step 1:** Run `git init`. Run `uv init --package --name relay` and arrange the `src/relay/` layout above. Add dependencies: `pydantic`, `mcp`, `httpx`, `fastapi`, `uvicorn`, `psycopg[binary]`, `pgvector`, `openai`, `anthropic`. Add dev dependency `pytest`. Set `requires-python = ">=3.12"`.
 - [ ] **Step 2:** In `pyproject.toml`, add pytest config: markers `live` and `db`, and `addopts = "-m 'not live and not db'"`. `.gitignore`: `.venv/`, `__pycache__/`, `.env`, `.pytest_cache/`.
 - [ ] **Step 3:** Write failing tests in `tests/common/test_models.py`:
   - `test_handoff_schema_has_all_spec_fields`: `set(Handoff.model_fields)` equals the 15 field names in §6.
@@ -435,7 +435,7 @@ class FakeEmbedder: ...             # filled in by Task 14
 - [ ] **Step 3:** Write one live test marked `live`: a state with a short message and the question "Does `message` state a decision?" returns a float in `[0, 1]`.
 - [ ] **Step 4:** Run `uv run pytest tests/local/test_jev.py -v`. Expected: FAIL.
 - [ ] **Step 5:** Implement `jev.py` and `FakeJev`.
-- [ ] **Step 6:** Run the tests. Expected: PASS. With Kaden's go-ahead and `TYPESAFE_API_KEY` set, run `uv run pytest -m live tests/live/test_jev_live.py -v`.
+- [ ] **Step 6:** Run the tests. Expected: PASS. With the user's go-ahead and `TYPESAFE_API_KEY` set, run `uv run pytest -m live tests/live/test_jev_live.py -v`.
 - [ ] **Step 7:** Commit: `feat: Jev client`.
 
 ### Task 8: Judge
@@ -625,7 +625,7 @@ Each class does one thing: send `system` and `user` to its provider with `Handof
 - [ ] **Step 3:** Write the swap test (§11), marked `live`: distill `tests/fixtures/claude_code/basic.jsonl` and `tests/fixtures/codex/basic.jsonl` with both classes; all four results validate as `Handoff` and every cited ID exists in the input.
 - [ ] **Step 4:** Run `uv run pytest tests/local/test_distillers.py -v`. Expected: FAIL.
 - [ ] **Step 5:** Implement both classes.
-- [ ] **Step 6:** Run the tests. Expected: PASS. With Kaden's go-ahead and both API keys set, run `uv run pytest -m live tests/live/test_swap.py -v`.
+- [ ] **Step 6:** Run the tests. Expected: PASS. With the user's go-ahead and both API keys set, run `uv run pytest -m live tests/live/test_swap.py -v`.
 - [ ] **Step 7:** Commit: `feat: OpenAI and Anthropic distillers`.
 
 ### Task 12: Verification
@@ -951,7 +951,7 @@ def main() -> None    # relay-hook --tool claude_code|codex; reads JSON from std
 - [ ] **Step 3:** Run `uv run pytest tests/local/test_hook.py -v`. Expected: FAIL.
 - [ ] **Step 4:** Implement `hook.py`.
 - [ ] **Step 5:** Run the tests. Expected: PASS.
-- [ ] **Step 6:** Write the README's setup section with the exact commands Step 1 confirmed: registering `relay-mcp --tool claude_code` at user level in Claude Code, registering `relay-mcp --tool codex` in Codex, adding the three hooks to Claude Code's user settings, and whatever Codex supports. Kaden runs these by hand, since they change personal tool settings. If Codex lacks the hooks, `main` in `server.py` passes `hooks_available=False` for `codex` (§7).
+- [ ] **Step 6:** Write the README's setup section with the exact commands Step 1 confirmed: registering `relay-mcp --tool claude_code` at user level in Claude Code, registering `relay-mcp --tool codex` in Codex, adding the three hooks to Claude Code's user settings, and whatever Codex supports. The user runs these, since they change personal tool settings. If Codex lacks the hooks, `main` in `server.py` passes `hooks_available=False` for `codex` (§7).
 - [ ] **Step 7:** Commit: `feat: relay-hook and setup instructions`.
 
 ## Phase 6: Proving it
@@ -965,7 +965,7 @@ def main() -> None    # relay-hook --tool claude_code|codex; reads JSON from std
 - [ ] **Step 1:** Pick two or three real sessions from each tool. Run each through its adapter and `redact`, read the redacted output by eye for anything private, and save the redacted event lists as fixtures. One must contain a decision that is later replaced (§11).
 - [ ] **Step 2:** For each, hand-write `expected.json`: the decisions and dead ends a good handoff must contain, and for the replaced-decision session, the decision that must **not** appear.
 - [ ] **Step 3:** Write `test_golden.py`, marked `live`: run the real pipeline on each fixture and assert that each expected decision and dead end is matched by a claim (judged by `Judge.support` of the expected text against the claim's cited events ≥ 0.7), that the replaced decision is absent from `decisions`, and that `final_scan` returned no reasons.
-- [ ] **Step 4:** With Kaden's go-ahead on cost and on which sessions are sent, run `uv run pytest -m live tests/live/test_golden.py -v`. Adjust question wording and the four thresholds in `judge.py` until it passes. Check each change on a session not used for tuning. Record the final values and date in a comment above the constants.
+- [ ] **Step 4:** With the user's go-ahead on cost and on which sessions are sent, run `uv run pytest -m live tests/live/test_golden.py -v`. Adjust question wording and the four thresholds in `judge.py` until it passes. Check each change on a session not used for tuning. Record the final values and date in a comment above the constants.
 - [ ] **Step 5:** Run the cross-tool demo (§11) by hand with `docker compose up -d`: in a Claude Code session, ask the agent to capture the session, and wait for `relay_status` to report done. In a Codex session in the same repo, ask the agent to find and use that work. Then do the reverse. Note in `README.md` what each agent did and any tool description that needed changing.
 - [ ] **Step 6:** Run the full offline suite, `uv run pytest -v`, and the `db` suite, `uv run pytest -m db -v`. Expected: PASS.
 - [ ] **Step 7:** Commit: `test: golden transcripts and tuned thresholds`.
