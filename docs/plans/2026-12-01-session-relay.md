@@ -237,7 +237,7 @@ class Config(BaseModel):
     openai_model: str
     anthropic_model: str
     jev_model: str
-def load_config() -> Config   # defaults, then <home>/config.toml, then RELAY_* env vars
+def load_config(env: Mapping[str, str] | None = None) -> Config   # defaults, then <home>/config.toml, then RELAY_* env vars; env defaults to os.environ
 # API keys are read from OPENAI_API_KEY, ANTHROPIC_API_KEY, TYPESAFE_API_KEY at the point of use,
 # never stored in Config and never written to disk.
 
@@ -249,7 +249,7 @@ def changed_since(cwd: Path, remote: str | None, commit: str | None,
                   paths: list[str]) -> int | None   # None when the repo doesn't match or the commit is unknown
 ```
 
-- [ ] **Step 1:** Read the live OpenAI and Anthropic model docs and pick the current small, inexpensive model for each default (§12). Write the two names and the date checked in a comment above the defaults.
+- [x] **Step 1:** Read the live OpenAI and Anthropic model docs and pick the current small, inexpensive model for each default (§12). Write the two names and the date checked in a comment above the defaults.
 - [ ] **Step 2:** Write failing tests. Git tests build a throwaway repo in `tmp_path` with `git init`.
   - `test_defaults`: `load_config().distiller_provider == "openai"` and `service_url == "http://localhost:8787"`.
   - `test_env_overrides_file`: `RELAY_SERVICE_URL` wins over `config.toml`.
@@ -755,7 +755,7 @@ Rules:
 - The embedded text is title, goal, summary and each decision's `what`, dead end's `approach` and finding's `fact` (D4). `search` embeds the query with the same embedder.
 - `search`: `files` keeps handoffs touching any given path. `repo` is an exact match on `repo_remote`. With a query, order by cosine distance and set `score = 1 - distance`. Without one, order by `captured_at` descending with `score = None`. `summary_line` is the first sentence of the summary.
 
-- [ ] **Step 1:** Read the live OpenAI embeddings docs. Pick the current small embedding model (§12) and note its dimensions. Write `docker-compose.yml` with a `pgvector/pgvector` Postgres service on port 5432 and a named volume.
+- [ ] **Step 1:** Read the live OpenAI embeddings docs. Pick the current small embedding model (§12) and note its dimensions. (Checked 2026-12-01: the docs list `text-embedding-3-small` as the small embedding model; its model page doesn't state dimensions, so confirm them from the embeddings guide.) Write `docker-compose.yml` with a `pgvector/pgvector` Postgres service on port 5432 and a named volume.
 - [ ] **Step 2:** Write failing store tests (marked `db`, using `FakeEmbedder` and a test database that is emptied before each test):
   - `test_publish_then_get_round_trips`.
   - `test_republish_replaces_and_keeps_id`: publish version 1 then version 2; one row, same ID, `get` returns version 2, and version 1's evidence is gone.
