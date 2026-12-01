@@ -1,0 +1,36 @@
+[project]
+name = "relay"
+version = "0.1.0"
+description = "Turn coding-agent sessions into verified handoffs other agents can search and read"
+authors = [
+    { name = "Kaden Bradshaw" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.16.0",
+    "fastapi>=0.165.0",
+    "httpx>=0.29.0",
+    "mcp>=2.3.0",
+    "openai>=3.62.0",
+    "pgvector>=0.5.1",
+    "psycopg[binary]>=3.3.9",
+    "pydantic>=2.14.4",
+    "uvicorn>=0.55.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not live and not db'"
+markers = [
+    "live: calls a real paid API (OpenAI, Anthropic or TypeSafe); opt-in with -m live",
+    "db: needs Postgres from docker compose; opt-in with -m db",
+]
