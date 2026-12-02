@@ -1,4 +1,6 @@
+import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -109,3 +111,177 @@ def test_find_matches_session_meta_cwd(transcript: Path, root: Path, repo: Path,
 
 def test_get_adapter():
     assert get_adapter("codex").tool == "codex"
+
+
+# --- inline rollouts ---------------------------------------------------------------
+
+def meta(cwd: Path | None, **fields) -> dict:
+    payload = {"timestamp": "2026-11-21T09:00:00Z", **fields}
+    if cwd is not None:
+        payload["cwd"] = str(cwd)
+    return {"timestamp": "2026-11-21T09:00:00Z", "type": "session_meta", "payload": payload}
+
+
+def item(payload: dict, timestamp: str = "2026-11-21T09:01:00Z") -> dict:
+    return {"timestamp": timestamp, "type": "response_item", "payload": payload}
+
+
+def user(*texts: str, labels: list[str] | None = None, parts: list[dict] | None = None) -> dict:
+    payload = {"type": "message", "role": "user",
+               "content": (parts or []) + [{"type": "input_text", "text": t} for t in texts]}
+    if labels is not None:
+        payload["internal_chat_message_metadata_passthrough"] = {"content_item_kinds": labels}
+    return item(payload)
+
+
+def write_rollout(path: Path, lines: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    return path
+
+
+def test_event_timestamps_and_tool_names(transcript: Path, root: Path):
+    events = CodexAdapter(root).read(transcript).events
+    assert [e.timestamp.strftime("%H:%M") for e in events] == [
+        "09:02", "09:03", "09:04", "09:05", "09:06", "09:07", "09:08", "09:09", "09:10", "09:11",
+    ]
+    assert [e.tool_name for e in events[3:9]] == ["exec", "exec", "exec", "exec", "wait", "wait"]
+
+
+def test_output_without_a_matching_call(tmp_path: Path, repo: Path):
+    path = write_rollout(tmp_path / "rollout-x.jsonl", [
+        meta(repo),
+        item({"type": "function_call_output", "call_id": "c_unknown", "output": "orphan output"}),
+    ])
+    [event] = CodexAdapter(tmp_path).read(path).events
+    assert (event.kind, event.call_id, event.tool_name, event.path) == ("tool_result", "c_unknown", None, None)
+
+
+def test_multi_part_and_empty_items(tmp_path: Path, repo: Path):
+    image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+    path = write_rollout(tmp_path / "rollout-x.jsonl", [
+        meta(repo),
+        item({"type": "reasoning", "summary": [{"type": "summary_text", "text": "first thought"},
+                                               {"type": "summary_text", "text": "second thought"}]}),
+        item({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]}),
+        item({"type": "function_call", "call_id": "c1", "name": "wait"}),
+        item({"type": "function_call_output", "call_id": "c1"}),
+        item({"type": "custom_tool_call_output", "call_id": "c1", "output": [
+            {"type": "input_text", "text": "out one"}, image, {"type": "input_text", "text": "out two"},
+        ]}),
+    ])
+    reasoning, call, output = CodexAdapter(tmp_path).read(path).events
+    assert (reasoning.kind, reasoning.text) == ("reasoning", "first thought\nsecond thought")
+    assert (call.kind, call.text.rstrip()) == ("tool_call", "wait")
+    assert output.kind == "tool_result"
+    assert output.text.replace("\n", "") == "out oneout two"
+    assert output.text.startswith("out one\n")
+
+
+def test_user_items_are_kept_by_label_or_by_missing_tag(tmp_path: Path, repo: Path):
+    image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+    path = write_rollout(tmp_path / "rollout-x.jsonl", [
+        meta(repo),
+        user("# AGENTS.md instructions INJECTED", "Labeled request", labels=["environments.agents_md", "user.text"]),
+        user("<environment_context>OLD</environment_context>", "Unlabeled request", parts=[image]),
+    ])
+    events = CodexAdapter(tmp_path).read(path).events
+    assert [(e.kind, e.text) for e in events] == [
+        ("user_message", "Labeled request"),
+        ("user_message", "Unlabeled request"),
+    ]
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"id": "id-from-meta", "session_id": "other-id"}, "id-from-meta"),
+    ({"session_id": "session-id-only"}, "session-id-only"),
+    ({}, "rollout-x"),
+])
+def test_session_id_comes_from_the_first_session_meta(tmp_path: Path, repo: Path, fields: dict, expected: str):
+    path = write_rollout(tmp_path / "rollout-x.jsonl", [meta(repo, **fields), user("hello")])
+    assert CodexAdapter(tmp_path).read(path).source.session_id == expected
+    assert [c.session_id for c in CodexAdapter(tmp_path).find(repo)] == [expected]
+
+
+def test_find_started_at_from_session_meta_or_file_time(tmp_path: Path, repo: Path):
+    timed = write_rollout(tmp_path / "a" / "rollout-timed.jsonl", [meta(repo, id="timed")])
+    untimed = write_rollout(tmp_path / "b" / "rollout-untimed.jsonl", [meta(repo, id="untimed", timestamp=None)])
+    os.utime(timed, (1_700_000_000, 1_700_000_000))
+    os.utime(untimed, (1_700_000_000, 1_700_000_000))
+    started = {c.session_id: c.started_at for c in CodexAdapter(tmp_path).find(repo)}
+    assert started == {
+        "timed": datetime(2026, 11, 21, 9, 0, tzinfo=UTC),
+        "untimed": datetime.fromtimestamp(1_700_000_000, tz=UTC),
+    }
+
+
+def test_find_tolerates_lines_before_session_meta(tmp_path: Path, repo: Path):
+    write_rollout(tmp_path / "rollout-x.jsonl", [
+        {"timestamp": "2026-11-21T08:59:00Z", "type": "event_msg", "payload": {"type": "token_count"}},
+        meta(repo, id="late-meta"),
+        user("hello"),
+    ])
+    assert [c.session_id for c in CodexAdapter(tmp_path).find(repo)] == ["late-meta"]
+
+
+def test_find_without_a_user_message(tmp_path: Path, repo: Path):
+    write_rollout(tmp_path / "rollout-x.jsonl", [
+        meta(repo, id="quiet"),
+        item({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "only me"}]}),
+    ])
+    [found] = CodexAdapter(tmp_path).find(repo)
+    assert found.first_user_message == ""
+
+
+def test_rollout_without_session_meta(tmp_path: Path):
+    path = write_rollout(tmp_path / "rollout-x.jsonl", [user("hello")])
+    session = CodexAdapter(tmp_path).read(path)
+    assert session.source.session_id == "rollout-x"
+    assert session.repo_root is None
+    assert [e.text for e in session.events] == ["hello"]
+
+
+def test_default_root_is_codex_sessions_under_home(tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    write_rollout(home / ".codex" / "sessions" / "2026" / "11" / "21" / "rollout-x.jsonl", [meta(repo, id="s")])
+    assert [c.session_id for c in get_adapter("codex").find(repo)] == ["s"]
+
+
+def test_multi_file_patch_becomes_one_file_edit_per_file(tmp_path: Path, repo: Path):
+    patch = ("apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: src/app.py\n@@\n+x = 1\n"
+             "*** Add File: .env\n+DB_HOST=db.internal\n*** Delete File: old.py\n*** End Patch\nEOF")
+    path = write_rollout(tmp_path / "rollout-x.jsonl", [
+        meta(repo),
+        item({"type": "custom_tool_call", "name": "exec", "call_id": "c1", "input": patch}, "2026-11-21T09:05:00Z"),
+        item({"type": "custom_tool_call_output", "call_id": "c1", "output": "Success."}),
+    ])
+    events = CodexAdapter(tmp_path).read(path).events
+    assert [(e.kind, e.call_id, e.tool_name, e.path) for e in events] == [
+        ("file_edit", "c1", "exec", "src/app.py"),
+        ("file_edit", "c1", "exec", ".env"),
+        ("file_edit", "c1", "exec", "old.py"),
+        ("tool_result", "c1", "exec", "src/app.py"),
+    ]
+    assert [e.text for e in events[:3]] == [
+        "exec *** Update File: src/app.py\n@@\n+x = 1",
+        "exec *** Add File: .env\n+DB_HOST=db.internal",
+        "exec *** Delete File: old.py",
+    ]
+    assert {e.timestamp.strftime("%H:%M") for e in events[:3]} == {"09:05"}
+
+
+def test_single_file_patch_keeps_its_whole_call_text(transcript: Path, root: Path):
+    edit = CodexAdapter(root).read(transcript).events[5]
+    assert edit.text == (
+        "exec apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: src/uploader.py\n@@\n-send()\n"
+        "+retry(send)\n*** End Patch\nEOF"
+    )
+
+
+def test_two_file_patch_is_split_too(tmp_path: Path, repo: Path):
+    patch = "*** Begin Patch\n*** Update File: a.py\n+a\n*** Update File: .env\n+B=1\n*** End Patch"
+    path = write_rollout(tmp_path / "rollout-x.jsonl", [
+        meta(repo), item({"type": "custom_tool_call", "name": "exec", "call_id": "c1", "input": patch}),
+    ])
+    assert [e.path for e in CodexAdapter(tmp_path).read(path).events] == ["a.py", ".env"]

@@ -19,7 +19,7 @@ class StubAdapter:
         self.candidates = candidates
 
     def find(self, cwd: Path) -> list[SessionCandidate]:
-        return self.candidates
+        return self.candidates if cwd == CWD else []  # only CWD has transcripts
 
     def read(self, transcript: Path):
         raise NotImplementedError
@@ -82,18 +82,20 @@ def test_resolve_registered_id(store: SessionStore):
 def test_resolve_unregistered_id_through_adapter(store: SessionStore):
     adapter = StubAdapter([candidate("s1", 500), candidate("s2", 1)])
     result = store.resolve("claude_code", CWD, "s1", adapter, NOW)
-    assert isinstance(result, Session) and result.transcript_path == Path("/t/s1.jsonl")
-    assert store.get("s1") is not None
+    assert isinstance(result, Session)
+    assert (result.transcript_path, result.cwd) == (Path("/t/s1.jsonl"), CWD)
+    assert store.get("s1") == result
 
 
 def test_resolve_unknown_id_raises(store: SessionStore):
-    with pytest.raises(NoSessionFound):
+    with pytest.raises(NoSessionFound, match="missing"):
         store.resolve("claude_code", CWD, "missing", StubAdapter([candidate("s1", 1)]), NOW)
 
 
 def test_resolve_single_recent_candidate(store: SessionStore):
     result = store.resolve("claude_code", CWD, None, StubAdapter([candidate("s1", 5), candidate("old", 120)]), NOW)
     assert isinstance(result, Session) and result.session_id == "s1"
+    assert (result.transcript_path, result.cwd) == (Path("/t/s1.jsonl"), CWD)
 
 
 def test_resolve_several_returns_candidates(store: SessionStore):
@@ -103,7 +105,7 @@ def test_resolve_several_returns_candidates(store: SessionStore):
 
 
 def test_resolve_ignores_stale_transcripts(store: SessionStore):
-    with pytest.raises(NoSessionFound):
+    with pytest.raises(NoSessionFound, match=str(CWD)):
         store.resolve("claude_code", CWD, None, StubAdapter([candidate("old", 120)]), NOW)
 
 
@@ -153,3 +155,37 @@ def test_mark_published(store: SessionStore):
     store.finish_capture(capture.id, "done", record=make_record(), evidence=[])
     store.mark_published("s1", "handoff-uuid")
     assert store.last_capture("s1").handoff_id == "handoff-uuid"
+
+
+def test_store_creates_missing_parent_folders(tmp_path: Path):
+    home = tmp_path / "not" / "yet" / "relay-home"
+    SessionStore(home).register("claude_code", "s1", Path("/t/s1.jsonl"), CWD)
+    assert home.is_dir()
+
+
+def test_register_keeps_paths(store: SessionStore):
+    session = store.register("claude_code", "s1", Path("/t/s1.jsonl"), CWD)
+    assert (session.tool, session.transcript_path, session.cwd) == ("claude_code", Path("/t/s1.jsonl"), CWD)
+
+
+def test_resolve_window_includes_its_edge(store: SessionStore):
+    # RECENT is 30 minutes: a transcript changed exactly 30 minutes ago still counts, 31 does not.
+    result = store.resolve("claude_code", CWD, None, StubAdapter([candidate("edge", 30), candidate("past", 31)]), NOW)
+    assert isinstance(result, Session) and result.session_id == "edge"
+
+
+def test_capture_records_local_flag(store: SessionStore):
+    store.register("claude_code", "s1", Path("/t/s1.jsonl"), CWD)
+    assert store.begin_capture("s1", local=True).local is True
+    assert store.begin_capture("s1", local=False).local is False
+
+
+def test_get_unknown_capture(store: SessionStore):
+    assert store.get_capture("nope") is None
+
+
+def test_local_handoff_without_evidence(store: SessionStore):
+    store.register("claude_code", "s1", Path("/t/s1.jsonl"), CWD)
+    capture = store.begin_capture("s1", local=True)
+    store.finish_capture(capture.id, "done", record=make_record())
+    assert store.local_handoff("s1") == (make_record(), [])

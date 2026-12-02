@@ -2,7 +2,7 @@
 
 import pytest
 
-from relay.local.redaction.rules import find_hits, is_sensitive_path, mask
+from relay.local.redaction.rules import Hit, _without_overlaps, find_hits, is_sensitive_path, mask
 
 FAKE = {
     "openai_key": "sk-proj-" + "a1B2c3D4" * 4,
@@ -83,3 +83,53 @@ def test_not_sensitive_paths(path: str):
 def test_mask_reveals_at_most_three_characters():
     assert mask(FAKE["openai_key"]) == f'[{len(FAKE["openai_key"])}-char high-entropy string starting "sk-"]'
     assert mask("abcdefgh") == '[8-char high-entropy string starting "ab"]'
+
+
+@pytest.mark.parametrize("token", [
+    "ExponentialBackoffRetryPolicy",  # letters only: an identifier, not a secret
+    "31415926535897932384626",        # digits only: a number, not a secret
+    "ab12" * 6,                       # mixed, but a repeating pattern (2 bits per character)
+])
+def test_tokens_that_are_not_random_are_not_hits(token: str):
+    assert find_hits(f"value {token} end") == []
+
+
+def test_entropy_of_exactly_three_bits_is_a_hit():
+    token = "abcd1234" * 3  # 8 symbols used equally often: exactly 3.0 bits per character
+    assert tokens(f"value {token} end") == [("high_entropy", token)]
+
+
+@pytest.mark.parametrize(("last_segment", "is_hit"), [("qX7vLp2Nw9RtKm3", False), ("qX7vLp2Nw9RtKm3Z", True)])
+def test_path_rule_needs_every_segment_under_16_chars(last_segment: str, is_hit: bool):
+    token = "ab/cd/" + last_segment
+    assert tokens(f"see {token} here") == ([("high_entropy", token)] if is_hit else [])
+
+
+def test_longer_hit_wins_at_the_same_start():
+    # The assignment covers the whole value; the entropy token stops at the ".". The
+    # shorter one would leave ".x9" of the value unredacted.
+    value = RANDOM + ".x9"
+    assert tokens(f"password: {value}") == [("assigned_secret", value)]
+
+
+def test_adjacent_hits_are_both_kept():
+    text = FAKE["private_key"] + FAKE["anthropic_key"]
+    assert tokens(text) == [("private_key", FAKE["private_key"]), ("anthropic_key", FAKE["anthropic_key"])]
+
+
+def test_uncertain_hit_ending_where_a_certain_one_starts_is_kept():
+    certain = Hit(start=10, end=20, kind="openai_key", certain=True)
+    before = Hit(start=0, end=10, kind="high_entropy", certain=False)
+    after = Hit(start=20, end=30, kind="high_entropy", certain=False)
+    assert _without_overlaps([before, after, certain]) == [before, certain, after]
+
+
+@pytest.mark.parametrize("path", [
+    "'.env'", '".env"', r"C:\proj\.env", r"C:\Users\x\.ssh\config", "/home/x/.docker/config.json", "~/.kube/config",
+])
+def test_sensitive_paths_in_other_forms(path: str):
+    assert is_sensitive_path(path)
+
+
+def test_empty_path_is_not_sensitive():
+    assert not is_sensitive_path("")

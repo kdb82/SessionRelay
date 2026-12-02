@@ -5,11 +5,62 @@ import pytest
 
 from relay.common.events import Event, estimate_tokens
 from relay.common.models import Decision
-from relay.local.jev import MAX_REQUEST_TOKENS, JevError
-from relay.local.judge import KEEP_AT, Judge, MaskedCandidate
+from relay.local.jev import MAX_REQUEST_TOKENS, JevError, Question
+from relay.local.judge import _REQUEST_BUDGET, _STATE_BUDGET, KEEP_AT, Judge, MaskedCandidate
 from tests.fakes import FakeJev
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
+
+# judge.py is the one audited home for Jev wording, so these literals break on purpose
+# when that wording changes.
+SESSION_NOTE = (
+    "Each entry is one step of a coding session between a person and an AI coding agent: "
+    "a message, the agent's reasoning, a tool call, a tool's output, or a file edit."
+)
+
+TRIM_QUESTIONS_FOR_E0001 = {
+    "e0001:decision": Question(
+        text="Does `events.e0001` state a decision about how to do the work?",
+        true_when="The person or agent chooses an approach, design, tool or value.",
+        false_when="The step only reports, asks, or runs something without choosing.",
+    ),
+    "e0001:abandoned": Question(
+        text="Does `events.e0001` show an approach being given up or rejected?",
+        true_when="Something that was tried or proposed is dropped, reverted, or ruled out.",
+        false_when="Nothing is dropped; the work continues as planned.",
+    ),
+    "e0001:finding": Question(
+        text="Does `events.e0001` reveal a fact learned about the code, tools or problem?",
+        true_when="It shows a cause, behavior, result or detail that was not known before.",
+        false_when="It repeats known information or routine output with nothing new.",
+    ),
+    "e0001:change": Question(
+        text="Does `events.e0001` make or describe a meaningful change to code or files?",
+        true_when="Code, config or files are created, edited or deleted in a way that matters.",
+        false_when="Nothing changes, or the change is trivial such as whitespace.",
+    ),
+    "e0001:constraint": Question(
+        text="Does `events.e0001` state a requirement or limit the work must respect?",
+        true_when="It names a rule, requirement, deadline, or something that must or must not be done.",
+        false_when="It states no rule or limit.",
+    ),
+    "e0001:open_question": Question(
+        text="Does `events.e0001` raise a question that the session has not answered?",
+        true_when="It asks or leaves open something that still needs an answer or decision.",
+        false_when="It asks nothing, or the question is answered in the same step.",
+    ),
+}
+
+
+def secret_question(description: str, context: str) -> Question:
+    return Question(
+        text=f"In this text, is the value shown as {description} a secret credential?\n\nText: {context}",
+        true_when="It is a secret that grants access, such as an API key, access token, password or private key.",
+        false_when=(
+            "It is an identifier that is safe to share, such as a session ID, git commit hash, "
+            "UUID, request ID, or file checksum."
+        ),
+    )
 
 
 def event(n: int, text: str, kind: str = "assistant_message") -> Event:
@@ -22,6 +73,36 @@ def event_text(state: dict, qid: str) -> str:
 
 def request_tokens(state: dict, questions: dict) -> int:
     return estimate_tokens(json.dumps(state)) + sum(estimate_tokens(q.model_dump_json()) for q in questions.values())
+
+
+def tokens(value: object) -> int:
+    """The size judge.py budgets with: estimate_tokens of the JSON, non-ASCII kept as is."""
+    return estimate_tokens(json.dumps(value, ensure_ascii=False))
+
+
+def event_of_view_tokens(n: int, size: int) -> Event:
+    """An event whose view ({"kind", "text"}) is exactly `size` tokens, short enough not to be cut."""
+    text = "z" * (3 * size - len(json.dumps({"kind": "assistant_message", "text": ""})))
+    assert len(text) <= 4_000 and tokens({"kind": "assistant_message", "text": text}) == size
+    return event(n, text)
+
+
+def trim_question_cost() -> int:
+    """Tokens judge.py budgets per event for its six trim questions (the unformatted templates)."""
+    return sum(tokens(q.model_copy(update={"text": q.text.replace("e0001", "{id}")}).model_dump())
+               for q in TRIM_QUESTIONS_FOR_E0001.values())
+
+
+def batch_sizes(requests: list, key: str) -> list[int]:
+    return [len(state[key]) for state, _ in requests]
+
+
+def candidate_of_tokens(size: int) -> MaskedCandidate:
+    """A candidate whose secret question is exactly `size` tokens."""
+    base = len(json.dumps(secret_question("[d]", "").model_dump(), ensure_ascii=False))
+    candidate = MaskedCandidate(description="[d]", context="x" * (3 * size - base))
+    assert tokens(secret_question(candidate.description, candidate.context).model_dump()) == size
+    return candidate
 
 
 def test_trim_keeps_events_above_threshold():
@@ -60,6 +141,53 @@ def test_trim_truncates_long_tool_output():
     assert "characters cut" in sent
 
 
+def test_trim_cuts_only_text_longer_than_head_plus_tail():
+    fake = FakeJev(0.0)
+    at_limit = "a" * 4_000
+    one_over = "h" * 2_000 + "m" + "t" * 2_000
+    Judge(fake).trim([event(1, at_limit, "tool_result"), event(2, one_over, "tool_result")])
+    sent = fake.requests[0][0]["events"]
+    assert sent["e0001"]["text"] == at_limit
+    assert sent["e0002"]["text"] == "h" * 2_000 + "\n[... 1 characters cut ...]\n" + "t" * 2_000
+
+
+def test_trim_sends_exact_state_and_questions():
+    fake = FakeJev(0.0)
+    Judge(fake).trim([event(1, "hello")])
+    assert fake.requests == [(
+        {"about": SESSION_NOTE, "events": {"e0001": {"kind": "assistant_message", "text": "hello"}}},
+        TRIM_QUESTIONS_FOR_E0001,
+    )]
+
+
+def test_trim_fills_request_budget_exactly_and_keeps_kept_events_from_every_request():
+    # 80 events of (size + question cost) tokens fill the request budget exactly, with the
+    # state well under its own budget; the 81st starts a new request.
+    size = _REQUEST_BUDGET // 80 - trim_question_cost()
+    assert 80 * (size + trim_question_cost()) == _REQUEST_BUDGET and 80 * size < _STATE_BUDGET
+    events = [event_of_view_tokens(n, size) for n in range(1, 161)]
+    fake = FakeJev(0.9)
+    assert Judge(fake).trim(events) == events
+    assert batch_sizes(fake.requests, "events") == [80, 80]
+
+
+def test_trim_splits_when_a_large_event_overflows_the_request_budget():
+    size = _REQUEST_BUDGET // 80 - trim_question_cost()
+    events = [event_of_view_tokens(n, size) for n in range(1, 81)] + [event_of_view_tokens(81, 1_300)]
+    fake = FakeJev(0.0)
+    Judge(fake).trim(events)
+    assert batch_sizes(fake.requests, "events") == [80, 1]
+
+
+def test_trim_budgets_non_ascii_text_at_its_real_size():
+    # Escaped as é these events would be 6x larger and overflow the state budget.
+    events = [event(n, "é" * 2_000) for n in range(1, 11)]
+    assert sum(tokens({"kind": e.kind, "text": e.text}) for e in events) < _STATE_BUDGET
+    fake = FakeJev(0.0)
+    Judge(fake).trim(events)
+    assert len(fake.requests) == 1
+
+
 def test_trim_splits_requests_under_limit():
     fake = FakeJev(0.0)
     Judge(fake).trim([event(n, "z" * 1_500) for n in range(1, 401)])
@@ -95,6 +223,84 @@ def test_secret_question_uses_masked_candidate():
     assert candidates[0].context in questions["c0"].text
 
 
+def test_secret_sends_exact_state_and_question():
+    fake = FakeJev(0.2)
+    candidate = MaskedCandidate(description='[40-char high-entropy string starting "aK9"]', context="KEY=[...]")
+    Judge(fake).secret_probabilities([candidate])
+    assert fake.requests == [(
+        {"about": "Text from a coding session in which possible secrets were masked."},
+        {"c0": Question(
+            text='In this text, is the value shown as [40-char high-entropy string starting "aK9"] '
+                 "a secret credential?\n\nText: KEY=[...]",
+            true_when="It is a secret that grants access, such as an API key, access token, password or private key.",
+            false_when="It is an identifier that is safe to share, such as a session ID, git commit hash, "
+                       "UUID, request ID, or file checksum.",
+        )},
+    )]
+
+
+def test_secret_requests_fill_the_request_budget_exactly():
+    quarter = _REQUEST_BUDGET // 4
+    fake = FakeJev(0.5)
+    assert Judge(fake).secret_probabilities([candidate_of_tokens(quarter) for _ in range(4)]) == [0.5] * 4
+    assert [len(q) for _, q in fake.requests] == [4]
+
+    fake = FakeJev(lambda state, qid, q: int(qid[1:]) / 10)
+    assert Judge(fake).secret_probabilities([candidate_of_tokens(quarter) for _ in range(5)]) == [0, 0.1, 0.2, 0.3, 0.4]
+    assert [list(q) for _, q in fake.requests] == [["c0", "c1", "c2", "c3"], ["c4"]]
+
+
+def test_secret_requests_hold_at_most_200_candidates():
+    fake = FakeJev(0.1)
+    Judge(fake).secret_probabilities([MaskedCandidate(description="[d]", context="c") for _ in range(201)])
+    assert [len(q) for _, q in fake.requests] == [200, 1]
+
+
+def test_support_sends_exact_state_and_question():
+    fake = FakeJev(0.85)
+    Judge(fake).support("Retries use backoff", [event(3, "switched to backoff", "tool_call")])
+    assert fake.requests == [(
+        {
+            "about": SESSION_NOTE,
+            "claim": "Retries use backoff",
+            "cited_events": [{"kind": "tool_call", "text": "switched to backoff", "id": "e0003"}],
+        },
+        {"supported": Question(
+            text="Do the events in `cited_events` support `claim`?",
+            true_when="The events show or state what the claim says.",
+            false_when="The claim adds facts, reasons or outcomes the events do not show, or the events contradict it.",
+        )},
+    )]
+
+
+def cited_events_of_tokens(size: int) -> list[Event]:
+    """20 uncut events whose cited views ({"kind", "text", "id"}) total `size` tokens, using all 3 spare chars."""
+    empty = [{"kind": "assistant_message", "text": "", "id": f"e{n:04d}"} for n in range(1, 21)]
+    spare = 3 * size + 2 - len(json.dumps(empty, ensure_ascii=False))
+    lengths = [spare // 20 + (1 if i < spare % 20 else 0) for i in range(20)]
+    events = [event(n, "s" * length) for n, length in zip(range(1, 21), lengths, strict=True)]
+    assert max(lengths) <= 4_000
+    assert tokens([{"kind": e.kind, "text": e.text, "id": e.id} for e in events]) == size
+    return events
+
+
+def test_support_sends_cited_events_whole_at_the_state_budget():
+    events = cited_events_of_tokens(_STATE_BUDGET)
+    fake = FakeJev(0.9)
+    Judge(fake).support("claim", events)
+    assert [c["text"] for c in fake.requests[0][0]["cited_events"]] == [e.text for e in events]
+
+
+def test_support_halves_cited_events_just_over_the_state_budget():
+    events = cited_events_of_tokens(_STATE_BUDGET)
+    events[0] = event(1, events[0].text + "s")
+    fake = FakeJev(0.9)
+    Judge(fake).support("claim", events)
+    cited = fake.requests[0][0]["cited_events"]
+    assert [c["text"] for c in cited] == [e.text[:2_000] for e in events]
+    assert [c["id"] for c in cited] == [e.id for e in events]
+
+
 def test_support_sends_claim_and_cited_events():
     fake = FakeJev(0.85)
     result = Judge(fake).support("Retries use exponential backoff", [event(3, "switched to backoff")])
@@ -112,6 +318,39 @@ def test_replaced_takes_highest_answer_across_requests():
     decision = Decision(what="Use backoff", why="Load", evidence=["e0001"])
     assert Judge(fake).replaced(decision, later) == 0.9
     assert len(fake.requests) > 1
+
+
+def test_replaced_sends_exact_state_and_question():
+    fake = FakeJev(0.2)
+    decision = Decision(what="Use backoff", why="Load spikes", evidence=["e0001"])
+    Judge(fake).replaced(decision, [event(2, "kept backoff")])
+    assert fake.requests == [(
+        {
+            "about": SESSION_NOTE,
+            "decision": {"what": "Use backoff", "why": "Load spikes"},
+            "later_events": [{"kind": "assistant_message", "text": "kept backoff", "id": "e0002"}],
+        },
+        {"replaced": Question(
+            text="Does any event in `later_events` replace or reverse `decision`?",
+            true_when="A later event chooses a different approach, undoes the decision, or says it no longer holds.",
+            false_when="Later events follow the decision, build on it, or are unrelated to it.",
+        )},
+    )]
+
+
+def test_replaced_windows_fill_the_state_budget_exactly():
+    # 20 events of 1,200 tokens fill the 24,000-token state budget exactly; 40 make two full windows.
+    size = _STATE_BUDGET // 20
+    later = [event_of_view_tokens(n, size) for n in range(1, 41)]
+    fake = FakeJev(0.1)
+    Judge(fake).replaced(Decision(what="d", why="w", evidence=[]), later)
+    assert batch_sizes(fake.requests, "later_events") == [20, 20]
+
+
+def test_replaced_windows_hold_at_most_200_events():
+    fake = FakeJev(0.1)
+    Judge(fake).replaced(Decision(what="d", why="w", evidence=[]), [event(n, "x") for n in range(1, 202)])
+    assert batch_sizes(fake.requests, "later_events") == [200, 1]
 
 
 def test_replaced_with_no_later_events():

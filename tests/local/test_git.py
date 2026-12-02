@@ -1,3 +1,4 @@
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,7 @@ def test_read_repo(repo: Path):
     assert len(snapshot.info.commit) == 40
     assert snapshot.info.remote == "github.com/owner/name"
     assert snapshot.author == "Test Author"
+    assert snapshot.info.captured_at.utcoffset() == timedelta(0)
 
 
 def test_read_repo_from_subfolder(repo: Path):
@@ -52,6 +54,15 @@ def test_detached_head_has_no_branch(repo: Path):
 ])
 def test_normalize_remote_forms(url: str):
     assert normalize_remote(url) == "github.com/o/n"
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    ("/srv/git/project.git", "srv/git/project"),  # a local path used as a remote
+    ("file:///srv/git/project.git", "srv/git/project"),  # a scheme with no host
+    ("https://github.com/acme/ProjectX", "github.com/acme/ProjectX"),  # path case and last letter kept
+])
+def test_normalize_remote_without_a_host_or_suffix(url: str, expected: str):
+    assert normalize_remote(url) == expected
 
 
 def test_remote_credentials_are_stripped(repo: Path):
@@ -87,3 +98,9 @@ def test_changed_since_different_repo(repo: Path):
 
 def test_changed_since_outside_git(tmp_path: Path):
     assert changed_since(tmp_path, None, "f" * 40, ["a.py"]) is None
+
+
+def test_changed_since_with_no_paths(repo: Path):
+    commit = git(repo, "rev-parse", "HEAD")
+    (repo / "a.py").write_text("a = 2\n")
+    assert changed_since(repo, None, commit, []) == 0

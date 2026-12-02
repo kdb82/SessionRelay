@@ -13,6 +13,11 @@ def test_defaults(tmp_path: Path):
     assert config.service_url == "http://localhost:8787"
 
 
+def test_reads_the_process_environment_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("RELAY_HOME", str(tmp_path))
+    assert load_config().home == tmp_path
+
+
 def test_home_defaults_to_dot_relay():
     assert load_config({}).home == Path.home() / ".relay"
 

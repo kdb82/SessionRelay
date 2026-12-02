@@ -7,7 +7,7 @@ import psycopg
 import pytest
 
 from relay.common.events import Event
-from relay.common.models import Decision, FileTouched, HandoffRecord, RepoInfo, SourceInfo
+from relay.common.models import DeadEnd, Decision, FileTouched, Finding, HandoffRecord, RepoInfo, SourceInfo
 from relay.service.store import HandoffStore, NotFound, NotOwner
 from tests.fakes import FakeEmbedder, make_handoff
 
@@ -41,14 +41,16 @@ def store(embedder: FakeEmbedder) -> HandoffStore:
 
 
 def record(session_id: str = "s1", *, owner: str = "relay-a", version: int = 1, title: str = "Add retry",
-           files: list[str] = (), remote: str = "github.com/o/n", minutes: int = 0) -> HandoffRecord:
+           files: list[str] = (), remote: str = "github.com/o/n", minutes: int = 0,
+           summary: str | None = None, **handoff_fields) -> HandoffRecord:
+    fields = dict(
+        title=title, summary=summary if summary is not None else f"{title} done. More detail follows.",
+        decisions=[Decision(what=f"{title} decision", why="w", evidence=["e0001"])],
+        files=[FileTouched(path=p, change="edited", role="r") for p in files],
+    ) | handoff_fields
     return HandoffRecord(
         schema_version=1,
-        handoff=make_handoff(
-            title=title, summary=f"{title} done. More detail follows.",
-            decisions=[Decision(what=f"{title} decision", why="w", evidence=["e0001"])],
-            files=[FileTouched(path=p, change="edited", role="r") for p in files],
-        ),
+        handoff=make_handoff(**fields),
         unverified=[], claim_confidence={"decision:0": 0.9},
         repo=RepoInfo(remote=remote, branch="main", commit="a" * 40, captured_at=NOW + timedelta(minutes=minutes)),
         source=SourceInfo(tool="codex", session_id=session_id, models=["m"], author="Ana", started_at=NOW, ended_at=NOW),
@@ -143,3 +145,51 @@ def test_get_unknown_id_raises_not_found(store: HandoffStore):
         store.get("00000000-0000-0000-0000-000000000000")
     with pytest.raises(NotFound):
         store.get("not-a-uuid")
+
+
+def test_errors_name_the_session_or_handoff(store: HandoffStore):
+    store.publish(record(owner="relay-a"), [])
+    with pytest.raises(NotOwner, match="codex session s1 belongs to another relay"):
+        store.publish(record(owner="relay-b"), [])
+    with pytest.raises(NotOwner, match="codex session s1 belongs to another relay"):
+        store.unpublish("codex", "s1", "relay-b")
+    with pytest.raises(NotFound, match="no handoff for codex session nope"):
+        store.unpublish("codex", "nope", "relay-a")
+    missing = "00000000-0000-0000-0000-000000000000"
+    with pytest.raises(NotFound, match=f"no handoff {missing}"):
+        store.get(missing)
+    with pytest.raises(NotFound, match=f"no handoff {missing}"):
+        store.evidence(missing, ["e0001"])
+    with pytest.raises(NotFound, match="no handoff not-a-uuid"):
+        store.get("not-a-uuid")
+
+
+def test_search_limit_defaults_to_10_and_is_clamped_to_1_to_100(store: HandoffStore):
+    for n in range(101):
+        store.publish(record(f"s{n}", minutes=n), [])
+    assert len(store.search(None, None, None)) == 10
+    assert len(store.search(None, None, None, limit=3)) == 3
+    assert len(store.search(None, None, None, limit=0)) == 1
+    assert len(store.search(None, None, None, limit=500)) == 100
+
+
+def test_search_applies_file_and_repo_filters_together(store: HandoffStore):
+    store.publish(record("s1", files=["src/a.py"], remote="github.com/o/one"), [])
+    store.publish(record("s2", files=["src/b.py"], remote="github.com/o/two"), [])
+    wanted = store.publish(record("s3", files=["src/a.py"], remote="github.com/o/two"), [])
+    assert [r.id for r in store.search("retry", ["src/a.py"], "github.com/o/two")] == [wanted]
+
+
+def test_embedding_text_joins_title_goal_summary_and_claims(store: HandoffStore, embedder: FakeEmbedder):
+    store.publish(record(
+        title="T", summary="S.", goal="G",
+        decisions=[Decision(what="D", why="w", evidence=["e0001"])],
+        dead_ends=[DeadEnd(approach="X", why_dropped="y", evidence=["e0001"])],
+        findings=[Finding(fact="F", evidence=["e0001"])],
+    ), [])
+    assert embedder.texts == ["T\nG\nS.\nD\nX\nF"]
+
+
+def test_summary_line_without_sentence_end_is_first_200_chars(store: HandoffStore):
+    store.publish(record(summary="word " * 60), [])
+    assert store.search(None, None, None)[0].summary_line == ("word " * 60).strip()[:200]

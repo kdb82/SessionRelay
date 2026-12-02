@@ -7,7 +7,8 @@ from fastapi.testclient import TestClient
 from relay.common.events import Event
 from relay.common.models import HandoffRecord, RepoInfo, SearchResult, SourceInfo
 from relay.common.reference import HEADER
-from relay.service.app import build_mcp_server, create_app
+from relay.service.app import PORT, build_mcp_server, create_app, main
+from relay.service.embeddings import EmbeddingError
 from relay.service.store import NotFound, NotOwner
 from tests.fakes import make_handoff
 
@@ -147,3 +148,82 @@ def test_mcp_over_http_rejects_unknown_host(store):
         response = client.post("/mcp/", json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
                                headers={"accept": "application/json, text/event-stream"})
     assert response.status_code == 421
+
+
+class FailingSearchStore(MemoryStore):
+    def search(self, query, files, repo, limit=10):
+        raise EmbeddingError("embedding failed: APIConnectionError")
+
+
+def test_store_errors_carry_their_message():
+    store = FailingSearchStore()
+    store.publish(make_record("relay-a"), [])
+    with TestClient(create_app(store), base_url="http://localhost:8787") as client:
+        missing = client.get("/v1/handoffs/unknown")
+        not_owner = publish(client, make_record("relay-b"))
+        search = client.post("/v1/search", json={"query": "retry"})
+    assert (missing.status_code, missing.json()) == (404, {"detail": "unknown"})
+    assert (not_owner.status_code, not_owner.json()) == (403, {"detail": "other relay"})
+    assert (search.status_code, search.json()) == (502, {"detail": "embedding failed: APIConnectionError"})
+
+
+def test_mcp_tool_call_over_http_needs_no_session(client, store):
+    # Stateless: an agent can call a tool without first opening a session.
+    store.publish(make_record(), [])
+    headers = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "get_handoff", "arguments": {"id": HANDOFF_ID}}}
+    response = client.post("/mcp/", json=request, headers=headers)
+    assert response.status_code == 200
+    assert response.json()["result"]["content"][0]["text"].startswith(HEADER)
+
+
+def test_service_host_setting_names_the_host_mcp_accepts(store, monkeypatch):
+    monkeypatch.setenv("RELAY_SERVICE_HOST", "relay.example.com")
+    with TestClient(create_app(store), base_url="http://relay.example.com") as client:
+        response = client.post("/mcp/", json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                               headers={"accept": "application/json, text/event-stream"})
+    assert response.status_code == 200
+
+
+class RecordingStore:
+    def __init__(self, dsn, embedder):
+        self.dsn, self.embedder, self.schema_ready = dsn, embedder, False
+
+    def init_schema(self):
+        self.schema_ready = True
+
+
+def run_main(monkeypatch) -> dict:
+    """Runs main() with the store, embedder and server replaced; returns what it built."""
+    import uvicorn
+
+    built: dict = {}
+    monkeypatch.setattr("relay.service.app.HandoffStore", lambda dsn, embedder: built.setdefault(
+        "store", RecordingStore(dsn, embedder)))
+    monkeypatch.setattr("relay.service.app.OpenAIEmbedder", lambda key: built.setdefault("key", key))
+    monkeypatch.setattr("relay.service.app.create_app", lambda store: ("app for", store))
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: built.update(app=app, **kwargs))
+    main()
+    return built
+
+
+def test_main_takes_its_settings_from_the_environment(monkeypatch):
+    fake_key = "sk-" + "a1B2" * 12
+    monkeypatch.setenv("DATABASE_URL", "postgresql://db/relay")
+    monkeypatch.setenv("OPENAI_API_KEY", fake_key)
+    monkeypatch.setenv("RELAY_LISTEN", "127.0.0.1")
+    built = run_main(monkeypatch)
+    store = built["store"]
+    assert (store.dsn, store.embedder, store.schema_ready) == ("postgresql://db/relay", fake_key, True)
+    assert built["app"] == ("app for", store)
+    assert (built["host"], built["port"]) == ("127.0.0.1", PORT)
+
+
+def test_main_starts_without_a_key_and_listens_on_all_interfaces(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://db/relay")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("RELAY_LISTEN", raising=False)
+    built = run_main(monkeypatch)
+    assert built["key"] == ""  # the service starts; embedding reports the missing key later
+    assert built["host"] == "0.0.0.0"

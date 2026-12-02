@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 
 from relay.common.events import Event
 from relay.common.models import CommandRun, DeadEnd, Decision, FileTouched, Finding, OpenTask
-from relay.local.judge import Judge
+from relay.local.judge import REPLACED_AT, SUPPORT_MIN, Judge
 from relay.local.verify import verify
 from tests.fakes import FakeDistiller, FakeJev, make_handoff
 
@@ -107,3 +107,25 @@ def test_other_fields_untouched():
     assert (result.handoff.open_tasks, result.handoff.files, result.handoff.commands) == (
         handoff.open_tasks, handoff.files, handoff.commands,
     )
+
+
+def test_support_exactly_at_threshold_passes():
+    claim = Finding(fact="503 under load", evidence=["e0001"])
+    result = verify(make_handoff(findings=[claim]), KEPT, jev(support=SUPPORT_MIN), FakeDistiller([]))
+    assert result.handoff.findings == [claim] and result.unverified == []
+
+
+def test_replaced_exactly_at_threshold_is_removed():
+    decision = Decision(what="Use a fixed delay", why="Simple", evidence=["e0002"])
+    result = verify(make_handoff(decisions=[decision]), KEPT, jev(replaced=REPLACED_AT), FakeDistiller([]))
+    assert result.handoff.decisions == []
+
+
+def test_support_is_asked_about_the_claim_with_cited_events_in_session_order():
+    kept = [Event(id=i, kind="assistant_message", timestamp=NOW, text=f"step {i}") for i in ("e9999", "e10000")]
+    calls: list = []
+    claim = DeadEnd(approach="Fixed delay", why_dropped="Too slow", evidence=["e10000", "e9999"])
+    verify(make_handoff(dead_ends=[claim]), kept, jev(calls=calls), FakeDistiller([]))
+    state = [state for qid, state in calls if qid == "supported"][0]
+    assert "Fixed delay" in state["claim"] and "Too slow" in state["claim"]
+    assert [e["id"] for e in state["cited_events"]] == ["e9999", "e10000"]

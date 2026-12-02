@@ -18,7 +18,9 @@ Shapes checked against real rollouts on 2026-12-01 (more than the spec lists):
       reasoning          usually only encrypted_content (skipped); a readable summary when present.
       custom_tool_call   name + free-text input. The coding tool is "exec"; file edits
                          happen inside it as apply_patch, so a call whose input holds a
-                         patch becomes a file_edit.
+                         patch becomes a file_edit. A patch that touches several files
+                         becomes one file_edit per file, each with its own path, so a
+                         sensitive file inside a larger patch is dropped like any other.
       custom_tool_call_output   output is a string or a list of {type, text} items.
       function_call / function_call_output   name + JSON arguments, string output.
   - event_msg, compacted, token_usage_record and the rest are bookkeeping and are skipped.
@@ -38,6 +40,7 @@ from relay.local.adapters.base import (
 )
 
 _PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULTILINE)
+_PATCH_END = re.compile(r"^\*\*\* End Patch", re.MULTILINE)
 _INJECTED_TAGS = re.compile(
     r"^\s*<(environment_context|user_instructions|turn_aborted|external_browser_tabs|"
     r"ide_opened_file|ide_selection|artifact-view-context|system-reminder)\b"
@@ -98,6 +101,11 @@ def _add_item(log: EventLog, calls: dict, item: dict, when) -> None:
         patched = _PATCH_FILE.findall(body)
         path = patched[0].strip() if patched else None
         calls[item.get("call_id")] = (name, path)
+        if len(patched) > 1:
+            for file_path, section in _patch_sections(body):
+                log.add("file_edit", when, f"{name} {section}", tool_name=name,
+                        call_id=item.get("call_id"), path=file_path)
+            return
         log.add(
             "file_edit" if patched else "tool_call",
             when,
@@ -110,6 +118,17 @@ def _add_item(log: EventLog, calls: dict, item: dict, when) -> None:
         call_id = item.get("call_id")
         name, path = calls.get(call_id, (None, None))
         log.add("tool_result", when, _output_text(item.get("output")), tool_name=name, call_id=call_id, path=path)
+
+
+def _patch_sections(body: str) -> list[tuple[str, str]]:
+    """(path, text) for each file in a patch: its header line up to the next file or the end."""
+    headers = list(_PATCH_FILE.finditer(body))
+    sections = []
+    for index, header in enumerate(headers):
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(body)
+        text = _PATCH_END.split(body[header.start():end])[0]
+        sections.append((header.group(1).strip(), text.rstrip("\n")))
+    return sections
 
 
 def _user_texts(item: dict) -> list[str]:

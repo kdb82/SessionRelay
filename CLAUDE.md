@@ -62,8 +62,11 @@ docker compose up -d db                             # Postgres with pgvector, fo
 uv run pytest -m db -v                              # tests that need Postgres
 uv run pytest -m live -v                            # real-API tests, opt-in
 docker compose up -d --build                        # the whole shared service on :8787
+uv run mutmut run                                   # mutation tests over src/relay (offline tests only)
+uv run mutmut results                               # list surviving mutants; `uv run mutmut show <name>` for a diff
 ```
 
+- `service/store.py` is only covered by `db` tests, so mutmut reports its mutants as "no tests". To mutate it, run mutmut with `pytest_add_cli_args = ["-m", "db"]`, `only_mutate` set to the store and `--max-children 1` (its tests share one database).
 - `live` tests call OpenAI, Anthropic or TypeSafe and cost money. Ask before running them, and say what data will be sent.
 - API keys come only from the environment: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `TYPESAFE_API_KEY`. They are never written to config or compose files.
 - Test secrets are fake and built at run time (for example `"sk-" + "a1B2" * 12`), never pasted in as literals.

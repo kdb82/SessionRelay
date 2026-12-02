@@ -86,16 +86,27 @@ def _fields(event: Event) -> dict[str, str]:
 
 
 def _drop_sensitive_file_contents(events: list[Event]) -> list[Event]:
-    calls = {e.call_id: e for e in events if e.call_id and e.kind in ("tool_call", "file_edit")}
+    # A call can arrive as several events (a multi-file patch is one file_edit per file),
+    # so a result is dropped if any event of its call touched a sensitive file.
+    sensitive_calls = {
+        e.call_id for e in events
+        if e.call_id and e.kind in ("tool_call", "file_edit") and _touches_sensitive_file(e)
+    }
     out = []
     for event in events:
         sensitive = event.path is not None and is_sensitive_path(event.path)
-        if event.kind == "tool_result" and not sensitive and event.call_id in calls:
-            sensitive = any(is_sensitive_path(word) for word in _WORD.findall(calls[event.call_id].text))
+        if event.kind == "tool_result" and event.call_id in sensitive_calls:
+            sensitive = True
         if sensitive and event.kind in ("tool_result", "file_edit"):
             event = event.model_copy(update={"text": redaction_marker("sensitive_file")})
         out.append(event)
     return out
+
+
+def _touches_sensitive_file(call: Event) -> bool:
+    if call.path is not None and is_sensitive_path(call.path):
+        return True
+    return any(is_sensitive_path(word) for word in _WORD.findall(call.text))
 
 
 def _masked_context(text: str, hits: list[Hit], target: Hit) -> str:

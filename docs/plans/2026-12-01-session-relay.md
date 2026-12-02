@@ -1009,3 +1009,8 @@ Changes from the tasks above, made while building:
 - **Task 13:** the planted secrets are built at run time in the test, not stored as fixture files. Failure reasons are scrubbed with the redaction rules.
 - **Task 14:** database tests use their own `relay_test` database, so they never touch the service's data. The OpenAI embedder is created on first use, so the service starts without a key.
 - **Task 15:** the MCP SDK is version 2 (`MCPServer`, not `FastMCP`). The MCP endpoint keeps its DNS-rebinding protection, so only `localhost` and `127.0.0.1` hosts are accepted. Read-tool descriptions live in `common/reference.py`, shared by both servers.
+
+## Notes from mutation testing (2026-12-02)
+
+- **Task 5 / Task 8:** a Codex patch that touches several files becomes one `file_edit` per file, each with its own path. Before this, only the first file's path was kept, so a `.env` section inside a larger patch was not dropped. The redactor now drops a tool result if any event of its call touched a sensitive file.
+- Mutation testing with mutmut found and closed test gaps across every module. The survivors left are equivalent (case-insensitive SQL, header names and paths on macOS, `ensure_ascii=None`) or arbitrary literals (timeouts, error-body lengths).

@@ -27,6 +27,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "mutmut>=3.10.0",
     "pytest>=9.2.0",
 ]
 
@@ -38,3 +39,7 @@ markers = [
     "live: calls a real paid API (OpenAI, Anthropic or TypeSafe); opt-in with -m live",
     "db: needs Postgres from docker compose; opt-in with -m db",
 ]
+
+[tool.mutmut]
+source_paths = ["src/relay/"]
+pytest_add_cli_args_test_selection = ["tests/"]

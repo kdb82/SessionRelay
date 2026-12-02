@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from relay.common.events import CapturedSession, Event
+from relay.common.events import CapturedSession, Event, estimate_tokens
 from relay.common.models import Decision, Finding, RepoInfo, SourceInfo
 from relay.local.distill.base import DistillError
 from relay.local.jev import JevError
@@ -89,3 +89,49 @@ def test_distiller_echoing_a_new_token_blocks_publish():
     assert result.record is None
     assert result.failure.startswith("final scan blocked publish")
     assert KEY not in result.failure
+
+
+def test_usage_reports_totals_and_jev_deltas():
+    fake = FakeJev(lambda state, qid, q: 0.1 if qid == "replaced" else 0.9)
+    fake.requests_made, fake.tokens_used = 5, 100  # earlier captures with the same Jev
+    distiller = FakeDistiller([GOOD])
+    record = run_pipeline(session("a", "b"), Judge(fake), distiller, relay_id="r", capture_version=1).record
+    assert record.usage["jev"] == {"requests": fake.requests_made - 5, "tokens": 0}
+    assert record.usage["distiller"] == {
+        "calls": 1,
+        "input_tokens": estimate_tokens(distiller.requests[0].system + distiller.requests[0].user),
+        "output_tokens": 50,
+    }
+
+
+def test_claim_is_rewritten_inside_the_pipeline():
+    bad = Finding(fact="It fails under load", evidence=["e0001", "e9999"])
+    fixed = Finding(fact="503 under load", evidence=["e0001"])
+    distiller = FakeDistiller([make_handoff(findings=[bad]), make_handoff(findings=[fixed])])
+    record = run_pipeline(session("saw 503s"), judge(), distiller, relay_id="r", capture_version=1).record
+    assert record.handoff.findings == [fixed]
+    assert record.usage["retries"]["calls"] == 1
+
+
+def test_failure_message_redacts_every_secret():
+    token = "ghp_" + "Ab1Cd2Ef3G" * 4
+
+    def fail(request):
+        raise DistillError(f"bad {KEY} and {token} end")
+    result = run_pipeline(session("a"), judge(), FakeDistiller(fail), relay_id="r", capture_version=1)
+    assert result.failure == "distiller failed: bad [REDACTED:openai_key] and [REDACTED:github_token] end"
+
+
+def test_failure_message_is_capped_at_1000_chars():
+    def fail(request):
+        raise DistillError("x" * 2_000)
+    result = run_pipeline(session("a"), judge(), FakeDistiller(fail), relay_id="r", capture_version=1)
+    assert len(result.failure) == 1_000
+
+
+def test_final_scan_failure_lists_every_problem():
+    leaky = make_handoff(title=f"Key {KEY}", summary=f"Set the key to {KEY}")
+    result = run_pipeline(session("a"), judge(), FakeDistiller([leaky]), relay_id="r", capture_version=1)
+    assert result.failure == (
+        "final scan blocked publish: record.handoff.title: openai_key; record.handoff.summary: openai_key"
+    )

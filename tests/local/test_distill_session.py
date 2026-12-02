@@ -1,14 +1,19 @@
+import json
 import re
 from datetime import UTC, datetime
 
+import openai
+import anthropic
 import pytest
 
 from relay.common.events import Event, estimate_tokens
-from relay.common.models import Decision, Finding
+from relay.common.models import Decision, Finding, Handoff
 from relay.local.config import Config
 from relay.local.distill import prompts
+from relay.local.distill.anthropic import AnthropicDistiller
 from relay.local.distill.base import DistillError
-from relay.local.distill.session import distill_session, make_distiller, rewrite_claim
+from relay.local.distill.openai import OpenAIDistiller
+from relay.local.distill.session import HEADROOM, _chunks, distill_session, make_distiller, rewrite_claim
 from tests.fakes import FakeDistiller, make_handoff
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
@@ -76,11 +81,6 @@ def test_huge_single_event_is_cut_to_fit():
     assert all(estimate_tokens(r.system + r.user) <= 2_000 for r in fake.requests)
 
 
-def test_long_event_shown_as_head_and_tail():
-    text = prompts.render_event(ev(1, "h" * 5_000 + "t" * 5_000))
-    assert "characters cut" in text and text.count("h") <= 3_100
-
-
 def test_no_events_is_an_error():
     with pytest.raises(ValueError):
         distill_session([], FakeDistiller([make_handoff()]))
@@ -111,3 +111,174 @@ def test_make_distiller_needs_a_key(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with pytest.raises(DistillError, match="OPENAI_API_KEY"):
         make_distiller(Config(home=tmp_path))
+
+
+# --- sizing helpers: estimate_tokens is len // 3, so 3 * n characters are exactly n tokens ---
+
+MAX = 2_000  # max_input_tokens for the sized tests
+LIMIT = int(MAX * HEADROOM)
+SESSION_BUDGET = LIMIT - estimate_tokens(prompts.SESSION_SYSTEM)
+LABEL_LEN = len(prompts.render_event(ev(1, "")))  # "[e0001 assistant_message]\n"
+
+
+def sized(n: int, tokens: int) -> Event:
+    """An event whose rendered text is exactly `tokens` tokens (for n < 10_000)."""
+    return ev(n, "x" * (3 * tokens - LABEL_LEN))
+
+
+def big_partial(label: str, tokens: int) -> Handoff:
+    """A partial handoff whose merge-input JSON is about `tokens` tokens."""
+    return make_handoff(title=label + "." * (3 * tokens - 300))
+
+
+def titles_in(text: str) -> list[str]:
+    return re.findall(r"\"title\": \"([A-Z]\d)", text)
+
+
+def chunk_number(request) -> int:
+    return int(re.match(r"This is part (\d+) of", request.user).group(1))
+
+
+def test_events_exactly_at_the_budget_take_one_pass():
+    events = [sized(1, 600), sized(2, SESSION_BUDGET - 600)]
+    fake = FakeDistiller([make_handoff()], max_input_tokens=MAX)
+    distill_session(events, fake)
+    assert [r.user for r in fake.requests] == [
+        prompts.render_event(events[0]) + "\n\n" + prompts.render_event(events[1])
+    ]
+
+    one_over = FakeDistiller([make_handoff()], max_input_tokens=MAX)
+    distill_session([sized(1, 600), sized(2, SESSION_BUDGET - 599)], one_over)
+    assert one_over.requests[0].user.startswith("This is part 1 of 2")
+
+
+def test_chunk_and_merge_requests_carry_events_and_partials_in_order():
+    events = [sized(1, 560), sized(2, 560), sized(3, 150)]
+    first, second = make_handoff(title="Première partie"), make_handoff(title="Deuxième partie")
+    fake = FakeDistiller([first, second, make_handoff(title="Merged")], max_input_tokens=MAX)
+    handoff, usages = distill_session(events, fake)
+    r1, r2, r3 = (prompts.render_event(e) for e in events)
+    assert [(r.system, r.user) for r in fake.requests] == [
+        (prompts.SESSION_SYSTEM, prompts.CHUNK_NOTE.format(part=1, total=2) + "\n\n" + r1 + "\n\n" + r2),
+        (prompts.SESSION_SYSTEM, prompts.CHUNK_NOTE.format(part=2, total=2) + "\n\n" + r3),
+        (
+            prompts.MERGE_SYSTEM,
+            "Partial handoffs, in session order:\n\n"
+            "Part 1:\n" + json.dumps(first.model_dump(mode="json"), ensure_ascii=False) + "\n\n"
+            "Part 2:\n" + json.dumps(second.model_dump(mode="json"), ensure_ascii=False),
+        ),
+    ]
+    assert "Première partie" in fake.requests[2].user  # non-ASCII reaches the model as written
+    assert handoff.title == "Merged"
+    assert len(usages) == 3
+    assert all(estimate_tokens(r.system + r.user) <= LIMIT for r in fake.requests)
+
+
+def test_partials_that_fit_together_share_a_merge_and_requests_stay_in_the_limit():
+    sizes = {1: 600, 2: 600, 3: 400}  # 1+2 is over the merge budget, 2+3 fits
+    merged = iter(["M1", "M2", "M3"])
+
+    def reply(request):
+        if request.system == prompts.SESSION_SYSTEM:
+            n = chunk_number(request)
+            return big_partial(f"P{n}", sizes[n])
+        return make_handoff(title=next(merged))
+
+    fake = FakeDistiller(reply, max_input_tokens=MAX)
+    handoff, _ = distill_session([sized(n, 700) for n in (1, 2, 3)], fake)
+    merges = [titles_in(r.user) for r in fake.requests if r.system == prompts.MERGE_SYSTEM]
+    assert merges == [["P1"], ["P2", "P3"], ["M1", "M2"]]
+    assert all(estimate_tokens(r.system + r.user) <= LIMIT for r in fake.requests)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected_merges"),
+    [
+        (2, [["P1", "P2"]]),
+        (3, [["P1", "P2"], ["P3"], ["M1", "M2"]]),
+    ],
+)
+def test_partials_too_big_to_share_are_merged_in_pairs(chunks, expected_merges):
+    merged = iter(["M1", "M2", "M3", "M4"])
+
+    def reply(request):
+        if request.system == prompts.SESSION_SYSTEM:
+            return big_partial(f"P{chunk_number(request)}", 600)
+        return make_handoff(title=next(merged))
+
+    fake = FakeDistiller(reply, max_input_tokens=MAX)
+    distill_session([sized(n, 700) for n in range(1, chunks + 1)], fake)
+    merges = [titles_in(r.user) for r in fake.requests if r.system == prompts.MERGE_SYSTEM]
+    assert merges == expected_merges
+
+
+def test_chunk_requests_stay_within_the_headroom():
+    fake = FakeDistiller([make_handoff()], max_input_tokens=MAX)
+    distill_session([sized(1, 560), sized(2, 560), sized(3, 150)], fake)
+    assert all(estimate_tokens(r.system + r.user) <= LIMIT for r in fake.requests)
+
+
+def test_chunks_fill_exactly_to_the_budget():
+    a, b = "a" * 12, "b" * 18  # 4 and 6 tokens
+    assert _chunks([a, b, a, b, a], 10) == [[a, b], [a, b], [a]]
+
+
+def test_event_at_the_chunk_budget_is_kept_whole():
+    whole = "w" * 30  # exactly 10 tokens
+    assert _chunks([whole], 10) == [[whole]]
+
+
+def test_event_over_the_chunk_budget_is_cut_to_fit():
+    big = "y" * 1_000
+    [[cut]] = _chunks([big], 100)
+    head, marker = cut.split("\n", 1)
+    assert marker == "[... cut to fit ...]"
+    assert big.startswith(head)
+    assert estimate_tokens(cut) <= 100
+
+
+def test_event_render_format():
+    assert prompts.render_event(ev(1, "hi")) == "[e0001 assistant_message]\nhi"
+    edit = Event(id="e0002", kind="file_edit", timestamp=NOW, text="diff", path="src/a.py")
+    assert prompts.render_event(edit) == "[e0002 file_edit path=src/a.py]\ndiff"
+
+
+def test_long_event_keeps_head_and_tail_with_the_cut_count():
+    assert prompts.render_event(ev(1, "0123456789"), cap=10) == "[e0001 assistant_message]\n0123456789"
+    assert prompts.render_event(ev(1, "0123456789ABCD"), cap=10) == (
+        "[e0001 assistant_message]\n01234\n[... 4 characters cut ...]\n9ABCD"
+    )
+
+
+def test_render_events_separates_events_and_applies_the_cap():
+    assert prompts.render_events([ev(1, "abcdef"), ev(2, "b")], cap=4) == (
+        "[e0001 assistant_message]\nab\n[... 2 characters cut ...]\nef\n\n[e0002 assistant_message]\nb"
+    )
+
+
+def test_make_distiller_builds_openai_with_its_key(tmp_path, monkeypatch):
+    key = "test-" + "o1" * 8
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    built: list[dict] = []
+    monkeypatch.setattr(openai, "OpenAI", lambda **kwargs: built.append(kwargs))
+    distiller = make_distiller(Config(home=tmp_path, openai_model="gpt-x"))
+    assert isinstance(distiller, OpenAIDistiller) and distiller.name == "openai:gpt-x"
+    assert built == [{"api_key": key}]
+
+
+def test_make_distiller_builds_anthropic_with_its_key(tmp_path, monkeypatch):
+    key = "test-" + "a1" * 8
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+    built: list[dict] = []
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kwargs: built.append(kwargs))
+    distiller = make_distiller(Config(home=tmp_path, distiller_provider="anthropic", anthropic_model="claude-x"))
+    assert isinstance(distiller, AnthropicDistiller) and distiller.name == "anthropic:claude-x"
+    assert built == [{"api_key": key}]
+
+
+def test_make_distiller_anthropic_needs_its_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-" + "o1" * 8)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(DistillError, match="^ANTHROPIC_API_KEY is not set$"):
+        make_distiller(Config(home=tmp_path, distiller_provider="anthropic"))

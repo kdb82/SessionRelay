@@ -3,10 +3,11 @@
 from datetime import UTC, datetime
 
 from relay.common.events import Event
-from relay.common.models import Handoff, HandoffRecord, RepoInfo, SourceInfo
+from relay.common.models import Decision, Handoff, HandoffRecord, RepoInfo, SourceInfo
 from relay.local.jev import JevError
-from relay.local.judge import Judge
+from relay.local.judge import SECRET_CLEAR_BELOW, Judge
 from relay.local.redaction import final_scan, redact
+from relay.local.redaction.rules import mask
 from tests.fakes import FakeJev
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
@@ -125,3 +126,95 @@ def test_paths_are_redacted_like_text():
     result = redact([ev(1, "edited", "file_edit", path=f"/tmp/{RANDOM}/config.py")], judge(0.9))
     assert RANDOM not in result.events[0].path
     assert final_scan(record(), result.events, result.clearance) == []
+
+
+class RecordingJudge:
+    """Records the masked candidates redact sends; answers every one with `answer`."""
+
+    def __init__(self, answer: float = 0.9):
+        self.answer = answer
+        self.candidates: list = []
+
+    def secret_probabilities(self, candidates):
+        self.candidates += candidates
+        return [self.answer] * len(candidates)
+
+
+def test_file_content_is_dropped_by_its_own_path():
+    # The calls name no sensitive file, so only the events' own paths can mark them.
+    events = [ev(1, "Read", "tool_call", call_id="c1"),
+              ev(2, "API_KEY=whatever", "tool_result", call_id="c1", path=".env"),
+              ev(3, "Write API_KEY=whatever", "file_edit", call_id="c2", path=".env")]
+    result = redact(events, judge()).events
+    assert [e.text for e in result] == ["Read", "[REDACTED:sensitive_file]", "[REDACTED:sensitive_file]"]
+
+
+def test_only_contents_of_sensitive_files_are_dropped():
+    events = [ev(1, "Read .env", "tool_call", call_id="c1", path=".env"),  # the call itself, not the contents
+              ev(2, "Read src/app.py", "tool_call", call_id="c2", path="src/app.py"),
+              ev(3, "print('hi')", "tool_result", call_id="c2", path="src/app.py"),
+              ev(4, "Edit src/app.py", "file_edit", call_id="c3", path="src/app.py")]
+    assert [e.text for e in redact(events, judge()).events] == [e.text for e in events]
+
+
+def test_result_of_a_patch_that_touched_a_sensitive_file_is_dropped():
+    patch = "apply_patch *** Update File: src/app.py\n+x = 1\n*** Update File: .env\n+DEBUG=1"
+    events = [ev(1, patch, "file_edit", call_id="c1", path="src/app.py"),
+              ev(2, "Success. Updated src/app.py and .env: DEBUG=1", "tool_result", call_id="c1", path="src/app.py")]
+    assert redact(events, judge()).events[1].text == "[REDACTED:sensitive_file]"
+
+
+def test_jev_sees_context_with_every_hit_replaced():
+    fake = RecordingJudge()
+    redact([ev(1, f"x {KEY} near {RANDOM} y")], fake)
+    assert [c.context for c in fake.candidates] == [f"x [REDACTED:openai_key] near {mask(RANDOM)} y"]
+
+
+def test_context_window_stops_exactly_200_chars_from_the_hit():
+    # A hit ending exactly where the window starts, or starting exactly where it ends, is outside it.
+    fake = RecordingJudge()
+    pad = " " * 200
+    redact([ev(1, KEY + pad + RANDOM + pad + KEY)], fake)
+    assert [c.context for c in fake.candidates] == [pad + mask(RANDOM) + pad]
+
+
+def test_hits_after_a_cleared_token_are_still_redacted():
+    result = redact([ev(1, f"session {UUID} key {KEY}")], judge(0.05))
+    assert result.events[0].text == f"session {UUID} key [REDACTED:openai_key]"
+
+
+def test_token_at_exactly_the_clear_threshold_is_redacted():
+    result = redact([ev(1, f"session {UUID}")], judge(SECRET_CLEAR_BELOW))
+    assert result.events[0].text == "session [REDACTED:high_entropy]"
+    assert result.clearance == frozenset()
+
+
+def test_final_scan_names_list_items():
+    leaky = record()
+    leaky.handoff.decisions = [Decision(what=f"Use {KEY}", why="w", evidence=["e0001"])]
+    assert final_scan(leaky, [], frozenset()) == ["record.handoff.decisions[0].what: openai_key"]
+
+
+def test_final_scan_evidence_paths_add_to_earlier_reasons():
+    evidence = [ev(1, f"leaked {KEY}"), ev(2, "edited", "file_edit", path="src/app.py"),
+                ev(3, "edited", "file_edit", path=f"{RANDOM}.py")]
+    assert final_scan(record(summary=f"key {KEY}"), evidence, frozenset()) == [
+        "record.handoff.summary: openai_key", "evidence.e0001.text: openai_key", "evidence.e0003.path: high_entropy",
+    ]
+
+
+def test_final_scan_applies_clearance_to_paths():
+    evidence = [ev(1, "edited", "file_edit", path=f"{RANDOM}.py")]
+    assert final_scan(record(), evidence, frozenset({RANDOM})) == []
+
+
+def test_result_is_dropped_when_any_edit_of_its_call_touched_a_sensitive_file():
+    # A multi-file patch arrives as one file_edit per file, all with the same call_id.
+    env_edit = ev(1, "apply_patch *** Update File: .env\n+DB_PASSWORD=hunter2hunter2", kind="file_edit",
+                  call_id="c1", path=".env")
+    app_edit = ev(2, "apply_patch *** Update File: src/app.py\n+x = 1", kind="file_edit", call_id="c1",
+                  path="src/app.py")
+    result = ev(3, "Success. Updated the following files:\nM src/app.py", kind="tool_result", call_id="c1",
+                path="src/app.py")
+    out = redact([env_edit, app_edit, result], judge(0.05)).events
+    assert [e.text for e in out] == ["[REDACTED:sensitive_file]", app_edit.text, "[REDACTED:sensitive_file]"]
