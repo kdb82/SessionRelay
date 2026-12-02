@@ -993,3 +993,19 @@ def main() -> None    # relay-hook --tool claude_code|codex; reads JSON from std
 | §10 items to verify | 3, 4, 5, 7, 11, 14, 18 (each has a "read the docs" or "check the real file" first step) |
 | §11 testing | 13 (planted secrets), 11 (swap), 19 (golden, cross-tool) |
 | §12 left to the builder | D4 to D11, 3, 14 |
+
+---
+
+## Notes from building Phases 3 and 4 (2026-12-01)
+
+Changes from the tasks above, made while building:
+
+- **Task 7:** Jev is called through its raw HTTP API (`POST /v1/systemone`) with httpx, not the TypeSafe SDK. The HTTP shape is documented exactly; the SDK's docs disagree on the response attribute name.
+- **Task 8:** trim batching budgets the question tokens as well as the event text, so a request never exceeds Jev's 64k limit whatever the event sizes.
+- **Task 9:** event file paths are redacted like event text. The planted-secret suite caught that the final scan checked paths the redactor never touched.
+- **Task 10:** the distiller sees each event cut to 6,000 characters (head and tail), to keep cost down.
+- **Task 11:** the Anthropic distiller sets effort explicitly and enables server-side refusal fallbacks. Both distillers cap chunks at 250k input tokens.
+- **Task 12:** a claim with no valid citations at all goes straight to `unverified`; there is nothing to rewrite it from.
+- **Task 13:** the planted secrets are built at run time in the test, not stored as fixture files. Failure reasons are scrubbed with the redaction rules.
+- **Task 14:** database tests use their own `relay_test` database, so they never touch the service's data. The OpenAI embedder is created on first use, so the service starts without a key.
+- **Task 15:** the MCP SDK is version 2 (`MCPServer`, not `FastMCP`). The MCP endpoint keeps its DNS-rebinding protection, so only `localhost` and `127.0.0.1` hosts are accepted. Read-tool descriptions live in `common/reference.py`, shared by both servers.

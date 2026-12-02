@@ -1,0 +1,207 @@
+"""The four judgments Session Relay asks of Jev, and the only place their wording lives.
+
+  trim                  which events are worth handing off (spec §5.3)
+  secret_probabilities  is an unclear token a credential? (spec §5.2, step 4)
+  support               do a claim's cited events back it up? (spec §5.5)
+  replaced              did a later event replace a decision? (spec §5.5)
+
+Jev answers judgments; the decisions (thresholds, what to keep or drop) are made by
+the callers in code. Each question asks for one judgment, phrased so "true" means yes.
+Thresholds start at the values in plan decision D10 and are tuned in Task 19.
+"""
+
+import json
+
+from pydantic import BaseModel
+
+from relay.common.events import Event, estimate_tokens
+from relay.common.models import Decision
+from relay.local.jev import MAX_QUESTION_TOKENS, MAX_REQUEST_TOKENS, Jev, Question
+
+KEEP_AT = 0.3             # trim keeps an event if any of its questions reaches this
+SECRET_CLEAR_BELOW = 0.3  # an unclear token is cleared only below this
+SUPPORT_MIN = 0.7         # a claim is supported at or above this
+REPLACED_AT = 0.5         # a decision counts as replaced at or above this
+
+TOOL_OUTPUT_HEAD = 2_000  # characters Jev sees from each end of a long event
+TOOL_OUTPUT_TAIL = 2_000
+
+# Leave room under Jev's limits for the questions and for estimate error.
+_STATE_BUDGET = MAX_QUESTION_TOKENS * 3 // 4
+_REQUEST_BUDGET = MAX_REQUEST_TOKENS * 3 // 4
+_EVENTS_PER_TRIM_REQUEST = 100
+
+_SESSION_NOTE = (
+    "Each entry is one step of a coding session between a person and an AI coding agent: "
+    "a message, the agent's reasoning, a tool call, a tool's output, or a file edit."
+)
+
+# One question per kind of content worth handing off (spec §5.3).
+_TRIM_QUESTIONS = {
+    "decision": Question(
+        text="Does `events.{id}` state a decision about how to do the work?",
+        true_when="The person or agent chooses an approach, design, tool or value.",
+        false_when="The step only reports, asks, or runs something without choosing.",
+    ),
+    "abandoned": Question(
+        text="Does `events.{id}` show an approach being given up or rejected?",
+        true_when="Something that was tried or proposed is dropped, reverted, or ruled out.",
+        false_when="Nothing is dropped; the work continues as planned.",
+    ),
+    "finding": Question(
+        text="Does `events.{id}` reveal a fact learned about the code, tools or problem?",
+        true_when="It shows a cause, behavior, result or detail that was not known before.",
+        false_when="It repeats known information or routine output with nothing new.",
+    ),
+    "change": Question(
+        text="Does `events.{id}` make or describe a meaningful change to code or files?",
+        true_when="Code, config or files are created, edited or deleted in a way that matters.",
+        false_when="Nothing changes, or the change is trivial such as whitespace.",
+    ),
+    "constraint": Question(
+        text="Does `events.{id}` state a requirement or limit the work must respect?",
+        true_when="It names a rule, requirement, deadline, or something that must or must not be done.",
+        false_when="It states no rule or limit.",
+    ),
+    "open_question": Question(
+        text="Does `events.{id}` raise a question that the session has not answered?",
+        true_when="It asks or leaves open something that still needs an answer or decision.",
+        false_when="It asks nothing, or the question is answered in the same step.",
+    ),
+}
+
+
+class MaskedCandidate(BaseModel):
+    """An unclear token as Jev may see it: never the raw value (spec §5.2)."""
+
+    description: str  # e.g. '[48-char high-entropy string starting "sk-"]'
+    context: str      # surrounding text, with every candidate replaced by its description
+
+
+class Judge:
+    def __init__(self, jev: Jev):
+        self.jev = jev
+
+    def trim(self, events: list[Event]) -> list[Event]:
+        """Keep the events worth handing off, in order, with their full text."""
+        keep: set[str] = set()
+        question_cost = sum(_tokens(q.model_dump()) for q in _TRIM_QUESTIONS.values())
+        for batch in _batches(events, _event_view, _STATE_BUDGET, _EVENTS_PER_TRIM_REQUEST, question_cost):
+            state = {"about": _SESSION_NOTE, "events": {e.id: _event_view(e) for e in batch}}
+            questions = {
+                f"{e.id}:{aspect}": q.model_copy(update={"text": q.text.format(id=e.id)})
+                for e in batch
+                for aspect, q in _TRIM_QUESTIONS.items()
+            }
+            answers = self.jev.ask(state, questions)
+            keep |= {qid.split(":")[0] for qid, p in answers.items() if p >= KEEP_AT}
+        return [e for e in events if e.id in keep]
+
+    def secret_probabilities(self, candidates: list[MaskedCandidate]) -> list[float]:
+        """P(the token is a credential), one per candidate, in order."""
+        results: list[float] = []
+        state = {"about": "Text from a coding session in which possible secrets were masked."}
+        for batch in _batches(candidates, lambda c: _secret_question(c).model_dump(), _REQUEST_BUDGET, 200):
+            offset = len(results)
+            questions = {f"c{offset + i}": _secret_question(c) for i, c in enumerate(batch)}
+            answers = self.jev.ask(state, questions)
+            results.extend(answers[f"c{offset + i}"] for i in range(len(batch)))
+        return results
+
+    def support(self, claim_text: str, cited: list[Event]) -> float:
+        """P(the cited events support the claim)."""
+        state = {
+            "about": _SESSION_NOTE,
+            "claim": claim_text,
+            "cited_events": _fit([_event_view(e) | {"id": e.id} for e in cited]),
+        }
+        question = Question(
+            text="Do the events in `cited_events` support `claim`?",
+            true_when="The events show or state what the claim says.",
+            false_when="The claim adds facts, reasons or outcomes the events do not show, or the events contradict it.",
+        )
+        return self.jev.ask(state, {"supported": question})["supported"]
+
+    def replaced(self, decision: Decision, later: list[Event]) -> float:
+        """P(a later event replaced the decision). Asked over windows of events; the highest answer wins."""
+        if not later:
+            return 0.0
+        question = Question(
+            text="Does any event in `later_events` replace or reverse `decision`?",
+            true_when="A later event chooses a different approach, undoes the decision, or says it no longer holds.",
+            false_when="Later events follow the decision, build on it, or are unrelated to it.",
+        )
+        highest = 0.0
+        for window in _batches(later, _event_view, _STATE_BUDGET, 200):
+            state = {
+                "about": _SESSION_NOTE,
+                "decision": {"what": decision.what, "why": decision.why},
+                "later_events": [_event_view(e) | {"id": e.id} for e in window],
+            }
+            highest = max(highest, self.jev.ask(state, {"replaced": question})["replaced"])
+        return highest
+
+
+# --- private -------------------------------------------------------------------
+
+def _event_view(event: Event) -> dict:
+    """What Jev sees of one event: long text cut to its head and tail."""
+    return {"kind": event.kind, "text": _cut(event.text)}
+
+
+def _cut(text: str) -> str:
+    if len(text) <= TOOL_OUTPUT_HEAD + TOOL_OUTPUT_TAIL:
+        return text
+    removed = len(text) - TOOL_OUTPUT_HEAD - TOOL_OUTPUT_TAIL
+    return f"{text[:TOOL_OUTPUT_HEAD]}\n[... {removed} characters cut ...]\n{text[-TOOL_OUTPUT_TAIL:]}"
+
+
+def _tokens(value: object) -> int:
+    return estimate_tokens(json.dumps(value, ensure_ascii=False))
+
+
+def _batches(items: list, view, state_budget: int, max_items: int, per_item_questions: int = 0) -> list[list]:
+    """Split items into consecutive groups whose views fit the state budget, and whose
+    views plus questions (per_item_questions tokens per item) fit the request budget."""
+    batches: list[list] = []
+    current: list = []
+    state_used = total_used = 0
+    for item in items:
+        size = _tokens(view(item))
+        too_big = (
+            state_used + size > state_budget
+            or total_used + size + per_item_questions > _REQUEST_BUDGET
+            or len(current) >= max_items
+        )
+        if current and too_big:
+            batches.append(current)
+            current, state_used, total_used = [], 0, 0
+        current.append(item)
+        state_used += size
+        total_used += size + per_item_questions
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _fit(views: list[dict]) -> list[dict]:
+    """Shrink each event's text evenly until all of them fit one question's budget."""
+    limit = TOOL_OUTPUT_HEAD + TOOL_OUTPUT_TAIL
+    while _tokens(views) > _STATE_BUDGET and limit > 200:
+        limit //= 2
+        views = [v | {"text": v["text"][:limit]} for v in views]
+    return views
+
+
+def _secret_question(candidate: MaskedCandidate) -> Question:
+    return Question(
+        text=(
+            f"In this text, is the value shown as {candidate.description} a secret credential?\n\n"
+            f"Text: {candidate.context}"
+        ),
+        true_when="It is a secret that grants access, such as an API key, access token, password or private key.",
+        false_when=(
+            "It is an identifier that is safe to share, such as a session ID, git commit hash, "
+            "UUID, request ID, or file checksum."
+        ),
+    )

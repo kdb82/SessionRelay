@@ -1,0 +1,34 @@
+# Shared service for local development (spec §4: Docker Compose for v1).
+# The database password below is a local-development placeholder, reachable only from this machine.
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: relay
+      POSTGRES_DB: relay
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - relay-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relay -d relay"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  service:
+    build:
+      context: .
+      dockerfile: src/relay/service/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://relay:relay@db:5432/relay
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}  # taken from your shell; never written here
+    ports:
+      - "127.0.0.1:8787:8787"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  relay-db:

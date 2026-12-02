@@ -1,0 +1,146 @@
+"""Removing secrets before anything leaves the machine (spec §5.2) and the last
+check before publishing (spec §5.6).
+
+redact(events, judge)
+  1. A tool result that read a sensitive file (.env, keys, credential files) is dropped whole.
+  2. Known secret formats are replaced with [REDACTED:<kind>].
+  3. Unclear tokens are sent to Jev as masked descriptions. Tokens Jev clears stay and
+     go on the clearance list; everything else is redacted. If Jev fails, all of them
+     are redacted: when unsure, redact.
+
+final_scan(record, evidence, clearance)
+  Reruns the rules over everything about to be published, with no Jev call. A hit
+  passes only if Jev cleared that exact token, or it is a value code wrote (commit
+  hash, session ID, relay ID). Any other hit blocks the publish.
+"""
+
+import re
+from typing import Any
+
+from pydantic import BaseModel
+
+from relay.common.events import Event
+from relay.common.models import HandoffRecord
+from relay.local.jev import JevError
+from relay.local.judge import SECRET_CLEAR_BELOW, Judge, MaskedCandidate
+from relay.local.redaction.rules import Hit, find_hits, is_sensitive_path, mask, redaction_marker
+
+_CONTEXT_CHARS = 200
+_WORD = re.compile(r"[^\s\"'`<>|;&()]+")
+
+
+class RedactionResult(BaseModel):
+    events: list[Event]
+    clearance: frozenset[str]  # exact tokens Jev cleared; kept in memory, never sent anywhere
+
+
+def redact(events: list[Event], judge: Judge) -> RedactionResult:
+    events = _drop_sensitive_file_contents(events)
+    # Both an event's text and its file path are checked: either can end up published.
+    found = [(event, {field: find_hits(value) for field, value in _fields(event).items()}) for event in events]
+
+    unclear: dict[str, MaskedCandidate] = {}
+    for event, hits_by_field in found:
+        for field, hits in hits_by_field.items():
+            value = _fields(event)[field]
+            for hit in hits:
+                token = value[hit.start:hit.end]
+                if not hit.certain and token not in unclear:
+                    unclear[token] = MaskedCandidate(description=mask(token), context=_masked_context(value, hits, hit))
+
+    cleared: set[str] = set()
+    if unclear:
+        try:
+            probabilities = judge.secret_probabilities(list(unclear.values()))
+            cleared = {token for token, p in zip(unclear, probabilities) if p < SECRET_CLEAR_BELOW}
+        except JevError:
+            cleared = set()  # when unsure, redact
+
+    redacted = [
+        event.model_copy(update={
+            field: _replace(_fields(event)[field], hits, cleared) for field, hits in hits_by_field.items() if hits
+        })
+        for event, hits_by_field in found
+    ]
+    return RedactionResult(events=redacted, clearance=frozenset(cleared))
+
+
+def final_scan(record: HandoffRecord, evidence: list[Event], clearance: frozenset[str]) -> list[str]:
+    allowed = set(clearance) | {
+        value for value in (record.repo.commit, record.source.session_id, record.owner_relay_id) if value
+    }
+    reasons: list[str] = []
+    for field, text in _strings(record.model_dump(mode="json"), "record"):
+        reasons += _problems(field, text, allowed)
+    for event in evidence:
+        reasons += _problems(f"evidence.{event.id}.text", event.text, allowed)
+        if event.path:
+            reasons += _problems(f"evidence.{event.id}.path", event.path, allowed)
+    return reasons
+
+
+# --- private -------------------------------------------------------------------
+
+def _fields(event: Event) -> dict[str, str]:
+    return {"text": event.text, "path": event.path} if event.path else {"text": event.text}
+
+
+def _drop_sensitive_file_contents(events: list[Event]) -> list[Event]:
+    calls = {e.call_id: e for e in events if e.call_id and e.kind in ("tool_call", "file_edit")}
+    out = []
+    for event in events:
+        sensitive = event.path is not None and is_sensitive_path(event.path)
+        if event.kind == "tool_result" and not sensitive and event.call_id in calls:
+            sensitive = any(is_sensitive_path(word) for word in _WORD.findall(calls[event.call_id].text))
+        if sensitive and event.kind in ("tool_result", "file_edit"):
+            event = event.model_copy(update={"text": redaction_marker("sensitive_file")})
+        out.append(event)
+    return out
+
+
+def _masked_context(text: str, hits: list[Hit], target: Hit) -> str:
+    """The text around one hit, with every hit in it replaced so no raw value shows."""
+    start = max(0, target.start - _CONTEXT_CHARS)
+    end = min(len(text), target.end + _CONTEXT_CHARS)
+    pieces, position = [], start
+    for hit in hits:
+        if hit.end <= start or hit.start >= end:
+            continue
+        pieces.append(text[position:max(position, hit.start)])
+        token = text[hit.start:hit.end]
+        pieces.append(redaction_marker(hit.kind) if hit.certain else mask(token))
+        position = hit.end
+    pieces.append(text[position:end])
+    return "".join(pieces)
+
+
+def _replace(text: str, hits: list[Hit], cleared: set[str]) -> str:
+    pieces, position = [], 0
+    for hit in hits:
+        token = text[hit.start:hit.end]
+        if not hit.certain and token in cleared:
+            continue
+        pieces.append(text[position:hit.start])
+        pieces.append(redaction_marker(hit.kind))
+        position = hit.end
+    pieces.append(text[position:])
+    return "".join(pieces)
+
+
+def _strings(value: Any, path: str):
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _strings(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _strings(item, f"{path}[{index}]")
+
+
+def _problems(field: str, text: str, allowed: set[str]) -> list[str]:
+    return [
+        f"{field}: {hit.kind}"  # names the field and the kind, never the value
+        for hit in find_hits(text)
+        if text[hit.start:hit.end] not in allowed
+    ]
