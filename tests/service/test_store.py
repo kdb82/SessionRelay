@@ -193,3 +193,33 @@ def test_embedding_text_joins_title_goal_summary_and_claims(store: HandoffStore,
 def test_summary_line_without_sentence_end_is_first_200_chars(store: HandoffStore):
     store.publish(record(summary="word " * 60), [])
     assert store.search(None, None, None)[0].summary_line == ("word " * 60).strip()[:200]
+
+
+def test_older_capture_does_not_replace_a_newer_one(store: HandoffStore):
+    handoff_id = store.publish(record(version=2, title="Newer"), events("e0002"))
+    assert store.publish(record(version=1, title="Older"), events("e0001")) == handoff_id
+    assert store.get(handoff_id).handoff.title == "Newer"
+    assert store.evidence(handoff_id, ["e0001", "e0002"]) == events("e0002")
+
+
+def test_same_version_republish_replaces(store: HandoffStore):
+    handoff_id = store.publish(record(version=1, title="First try"), [])
+    store.publish(record(version=1, title="Retry"), [])
+    assert store.get(handoff_id).handoff.title == "Retry"
+
+
+def test_concurrent_first_publishes_of_one_session_all_succeed(store: HandoffStore):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    barrier = Barrier(8)
+
+    def publish(version: int) -> str:
+        barrier.wait()
+        return store.publish(record(version=version, title=f"v{version}"), events(f"e000{version}"))
+
+    with ThreadPoolExecutor(8) as pool:
+        ids = list(pool.map(publish, range(1, 9)))
+    assert len(set(ids)) == 1
+    assert store.get(ids[0]).handoff.title == "v8"
+    assert len(store.search(None, None, None)) == 1

@@ -27,6 +27,7 @@ from relay.local.redaction.rules import Hit, find_hits, is_sensitive_path, mask,
 
 _CONTEXT_CHARS = 200
 _WORD = re.compile(r"[^\s\"'`<>|;&()]+")
+_LINE_PATH = re.compile(r"^([^\s:]+):")
 
 
 class RedactionResult(BaseModel):
@@ -86,21 +87,37 @@ def _fields(event: Event) -> dict[str, str]:
 
 
 def _drop_sensitive_file_contents(events: list[Event]) -> list[Event]:
-    # A call can arrive as several events (a multi-file patch is one file_edit per file),
-    # so a result is dropped if any event of its call touched a sensitive file.
+    """Drop every call, edit and result that names a sensitive file, and every search-result
+    line that comes from one. A call can arrive as several events (a multi-file patch is one
+    file_edit per file), so a result is dropped if any event of its call named one."""
     sensitive_calls = {
         e.call_id for e in events
         if e.call_id and e.kind in ("tool_call", "file_edit") and _touches_sensitive_file(e)
     }
     out = []
     for event in events:
-        sensitive = event.path is not None and is_sensitive_path(event.path)
-        if event.kind == "tool_result" and event.call_id in sensitive_calls:
-            sensitive = True
-        if sensitive and event.kind in ("tool_result", "file_edit"):
+        if event.kind in ("tool_call", "file_edit"):
+            sensitive = _touches_sensitive_file(event)
+        elif event.kind == "tool_result":
+            sensitive = (event.path is not None and is_sensitive_path(event.path)) or event.call_id in sensitive_calls
+        else:
+            sensitive = False
+        if sensitive:
             event = event.model_copy(update={"text": redaction_marker("sensitive_file")})
+        elif event.kind == "tool_result":
+            event = event.model_copy(update={"text": _drop_sensitive_lines(event.text)})
         out.append(event)
     return out
+
+
+def _drop_sensitive_lines(text: str) -> str:
+    """Search output names each match's file at the start of its line ("path:line:text")."""
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        match = _LINE_PATH.match(line)
+        if match and is_sensitive_path(match.group(1)):
+            lines[index] = redaction_marker("sensitive_file")
+    return "\n".join(lines)
 
 
 def _touches_sensitive_file(call: Event) -> bool:

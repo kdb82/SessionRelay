@@ -172,3 +172,24 @@ def test_background_process_records_its_outcome(store: SessionStore, session: Se
         time.sleep(0.1)
     current = store.get_capture(capture_id)
     assert (current.status, current.reason) == ("failed", "LookupError: TYPESAFE_API_KEY is not set")
+
+
+def test_publish_local_refuses_when_a_newer_capture_failed(store: SessionStore, session: Session):
+    run(store, session, local=True)                                    # version 1: a record
+    run(store, session, local=True, judge=judge(lambda s, qid, q: 0.0))  # version 2: nothing to hand off
+    client = StubClient()
+    with pytest.raises(LookupError, match="newest capture of session .* \\(version 2\\) failed: nothing to hand off"):
+        publish_local(store, client, SID)
+    assert client.published == []
+
+
+def test_publish_local_refuses_while_a_newer_capture_runs(store: SessionStore, session: Session):
+    run(store, session, local=True)
+    store.begin_capture(SID, True)  # version 2, still running
+    with pytest.raises(LookupError, match="\\(version 2\\) is still running"):
+        publish_local(store, StubClient(), SID)
+
+
+def test_publish_local_retries_a_capture_whose_publish_failed(store: SessionStore, session: Session):
+    run(store, session, client=StubClient(ServiceError("service down")))
+    assert publish_local(store, StubClient(), SID) == HANDOFF_ID

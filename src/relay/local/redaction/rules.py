@@ -41,9 +41,10 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 # "password = ..." style assignments. Uncertain: often code, not a value, so Jev decides.
+# Short values count too: a 7-character password is still a password.
 _ASSIGNMENT = re.compile(
     r"(?i)\b[\w.]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\w*"
-    r"[\"']?\s*[=:]\s*[\"']?([^\s\"',;)]{8,})"
+    r"[\"']?\s*[=:]\s*[\"']?([^\s\"',;)]{4,})"
 )
 
 _TOKEN = re.compile(r"[A-Za-z0-9_\-+/=]{20,}")
@@ -81,7 +82,7 @@ def find_hits(text: str) -> list[Hit]:
     for match in _TOKEN.finditer(text):
         if _looks_random(match.group()):
             hits.append(Hit(start=match.start(), end=match.end(), kind="high_entropy", certain=False))
-    return _without_overlaps([h for h in hits if REDACTED_PREFIX not in text[h.start:h.end]])
+    return _without_overlaps([h for h in hits if REDACTED_PREFIX not in text[h.start:h.end]], text)
 
 
 def mask(token: str) -> str:
@@ -110,10 +111,36 @@ def _entropy(token: str) -> float:
     return -sum(n / len(token) * math.log2(n / len(token)) for n in counts.values())
 
 
-def _without_overlaps(hits: list[Hit]) -> list[Hit]:
-    """Certain hits win over uncertain ones; then earlier, then longer."""
+def _without_overlaps(hits: list[Hit], text: str) -> list[Hit]:
+    """Non-overlapping hits. Certain hits win over uncertain ones; then earlier, then longer.
+
+    A hit that partly overlaps the ones already chosen is not simply dropped: each part of it
+    left outside them that still looks random is added to the hit it touches, so the tail of a
+    token that runs past a known key format is redacted with the key.
+    """
     chosen: list[Hit] = []
     for hit in sorted(hits, key=lambda h: (not h.certain, h.start, -(h.end - h.start))):
-        if all(hit.end <= c.start or hit.start >= c.end for c in chosen):
+        overlapping = sorted((c for c in chosen if hit.start < c.end and c.start < hit.end), key=lambda c: c.start)
+        if not overlapping:
             chosen.append(hit)
+            continue
+        for start, end in _uncovered(hit, overlapping):
+            if not _looks_random(text[start:end]):
+                continue
+            neighbor = next(c for c in overlapping if c.end == start or c.start == end)
+            grown = neighbor.model_copy(update={"start": min(neighbor.start, start), "end": max(neighbor.end, end)})
+            chosen = [grown if c is neighbor else c for c in chosen]
+            overlapping = [grown if c is neighbor else c for c in overlapping]
     return sorted(chosen, key=lambda h: h.start)
+
+
+def _uncovered(hit: Hit, covering: list[Hit]) -> list[tuple[int, int]]:
+    """The parts of hit's span outside the (sorted, non-overlapping) covering hits."""
+    pieces, position = [], hit.start
+    for c in covering:
+        if c.start > position:
+            pieces.append((position, c.start))
+        position = max(position, c.end)
+    if position < hit.end:
+        pieces.append((position, hit.end))
+    return pieces

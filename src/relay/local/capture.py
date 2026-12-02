@@ -86,11 +86,23 @@ def run_capture(capture_id: str, store: SessionStore, *, judge: Judge, distiller
 
 
 def publish_local(store: SessionStore, client: ServiceClient, session_id: str) -> str:
-    """Publish the newest captured handoff of this session. Raises LookupError or ServiceError."""
+    """Publish the newest captured handoff of this session. Raises LookupError or ServiceError.
+
+    Refuses when a newer capture than the stored handoff is running or failed, since
+    publishing then would share an older view of the session without saying so.
+    """
     local = store.local_handoff(session_id)
     if local is None:
         raise LookupError(f"no captured handoff for session {session_id}; run relay_capture first")
     record, evidence = local
+    newest = store.last_capture(session_id)
+    if newest is not None and newest.version > record.capture_version:
+        state = "is still running" if newest.status == "running" else f"failed: {newest.reason}"
+        raise LookupError(
+            f"the newest capture of session {session_id} (version {newest.version}) {state}; "
+            f"publishing now would share the older version {record.capture_version}. "
+            "Wait for it, or run relay_capture again."
+        )
     handoff_id = client.publish(record, evidence)
     store.mark_published(session_id, handoff_id)
     return handoff_id

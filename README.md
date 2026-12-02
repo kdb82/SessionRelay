@@ -26,7 +26,7 @@ These steps change your personal Claude Code and Codex settings, so run them you
 docker compose up -d --build
 ```
 
-It listens on `http://localhost:8787`. To give it search embeddings, set `OPENAI_API_KEY` in your shell before running the command.
+It listens on `http://localhost:8787`. Set `OPENAI_API_KEY` in your shell before running the command: the service embeds every handoff it stores and every search query. It starts without the key, but then every publish, and every search with a query, fails with "OPENAI_API_KEY is not set on the shared service".
 
 ### 2. Install the commands
 

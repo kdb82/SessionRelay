@@ -45,7 +45,7 @@ def test_high_entropy_token_is_uncertain():
 
 
 def test_password_assignment_is_uncertain():
-    hits = find_hits('db_password = "hunter22hunter"')
+    hits = find_hits(f'db_password = "{"hunter" + "22" * 4}"')
     assert [(h.kind, h.certain) for h in hits] == [("assigned_secret", False)]
 
 
@@ -121,7 +121,7 @@ def test_uncertain_hit_ending_where_a_certain_one_starts_is_kept():
     certain = Hit(start=10, end=20, kind="openai_key", certain=True)
     before = Hit(start=0, end=10, kind="high_entropy", certain=False)
     after = Hit(start=20, end=30, kind="high_entropy", certain=False)
-    assert _without_overlaps([before, after, certain]) == [before, certain, after]
+    assert _without_overlaps([before, after, certain], "x" * 30) == [before, certain, after]
 
 
 @pytest.mark.parametrize("path", [
@@ -133,3 +133,45 @@ def test_sensitive_paths_in_other_forms(path: str):
 
 def test_empty_path_is_not_sensitive():
     assert not is_sensitive_path("")
+
+
+def test_tail_of_a_token_past_a_known_format_is_redacted_with_it():
+    tail = "+/Zq9xW8vU7tS6rR5qP4oN3mL2"
+    text = f"token: {FAKE['openai_key']}{tail} end"
+    hits = find_hits(text)
+    assert [(h.kind, h.certain, text[h.start:h.end]) for h in hits] == [("openai_key", True, FAKE["openai_key"] + tail)]
+
+
+@pytest.mark.parametrize("text, value", [
+    ("PGPASSWORD=" + "s3cr" + "3t1" + " psql -h db", "s3cr" + "3t1"),
+    ("password: " + "hun" + "ter2", "hun" + "ter2"),
+    ("token = " + "ab" + "cd", "ab" + "cd"),
+])
+def test_short_assigned_secrets_are_uncertain_hits(text: str, value: str):
+    assert [(h.kind, h.certain, text[h.start:h.end]) for h in find_hits(text)] == [("assigned_secret", False, value)]
+
+
+def test_name_before_a_key_is_not_redacted_with_it():
+    text = f"export OPENAI_API_KEY={FAKE['openai_key']}"
+    assert tokens(text) == [("openai_key", FAKE["openai_key"])]
+
+
+TAIL = "+/Zq9xW8vU7tS6rR5qP4oN3mL2"
+
+
+def test_random_tail_is_redacted_even_after_a_plain_prefix():
+    # One random-token hit covers "OPENAI_API_KEY=<key><tail>": its prefix piece is skipped, its tail kept.
+    text = f"export OPENAI_API_KEY={FAKE['openai_key']}{TAIL}"
+    assert tokens(text) == [("openai_key", FAKE["openai_key"] + TAIL)]
+
+
+def test_random_pieces_on_both_sides_of_a_key_are_redacted_with_it():
+    prefix = "Zq9xW8vU7tS6rR5qP4oN3mL2+"
+    text = f"x {prefix}{FAKE['openai_key']}{TAIL} y"
+    assert tokens(text) == [("openai_key", prefix + FAKE["openai_key"] + TAIL)]
+
+
+def test_each_random_piece_joins_the_key_it_touches():
+    prefix = "Zq9xW8vU7tS6rR5qP4oN3mL2+"
+    text = f"x {prefix}{FAKE['openai_key']}+{FAKE['github_token']}{TAIL} y"
+    assert tokens(text) == [("openai_key", prefix + FAKE["openai_key"]), ("github_token", FAKE["github_token"] + TAIL)]

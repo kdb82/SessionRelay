@@ -1021,3 +1021,9 @@ Changes from the tasks above, made while building:
 - **Task 17:** `relay-mcp` takes its folder from `CLAUDE_PROJECT_DIR` (set by Claude Code), falling back to the working directory, which Codex sets to the session folder. The local `get_handoff` description adds one sentence about freshness to the shared one. The freshness value is stored under the `freshness` key without repeating the word. A tool call without a `session_id` that matches several sessions returns the list as normal text, not an error.
 - **Task 18:** Codex has `SessionStart`, `SessionEnd` and `PreCompact` hooks, so `hooks_available` is true for both tools. Codex hooks need the user's trust, and its MCP servers get a filtered environment, so the README's Codex block passes the API key names through `env_vars`. Verified behavior is in `README.md`.
 - **Follow-up:** the Codex adapter doesn't read compressed `.jsonl.zst` rollouts (older than about 7 days).
+
+## Fixes from the code review (2026-12-02)
+
+- Redaction: hits that partly overlap are no longer dropped; each leftover piece that looks random joins the hit it touches. Assignment values count from 4 characters. Any call or edit that names a sensitive file is dropped with its result (this covers Bash writes and Codex renames to `.env`), and search-result lines that start with a sensitive path are dropped.
+- Store: a publish replaces the stored handoff only for the same or a newer capture version, and concurrent first publishes of one session no longer collide.
+- `relay_publish` refuses when a newer capture of the session is running or failed.

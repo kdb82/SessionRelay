@@ -14,6 +14,7 @@ NOW = datetime(2026, 12, 1, tzinfo=UTC)
 KEY = "sk-proj-" + "a1B2c3D4" * 4
 UUID = "550e8400-e29b-41d4-a716-446655440000"
 RANDOM = "qX7v" + "Lp2Nw9Rt" * 4
+PASSWORD = "hun" + "ter2"
 COMMIT = "3f" + "9a1c4e7b2d" * 3 + "5e8f0a1b"
 
 
@@ -52,8 +53,8 @@ def test_cat_env_result_is_dropped():
     events = [ev(1, "exec cat .env", "tool_call", call_id="c1"),
               ev(2, "DEBUG=1\nNAME=app", "tool_result", call_id="c1")]
     result = redact(events, judge()).events
-    assert result[1].text == "[REDACTED:sensitive_file]"
-    assert result[0].text == "exec cat .env"
+    # The call is dropped too: a command naming a sensitive file can carry its contents.
+    assert [e.text for e in result] == ["[REDACTED:sensitive_file]", "[REDACTED:sensitive_file]"]
 
 
 def test_certain_hit_redacted_without_jev():
@@ -149,12 +150,14 @@ def test_file_content_is_dropped_by_its_own_path():
     assert [e.text for e in result] == ["Read", "[REDACTED:sensitive_file]", "[REDACTED:sensitive_file]"]
 
 
-def test_only_contents_of_sensitive_files_are_dropped():
-    events = [ev(1, "Read .env", "tool_call", call_id="c1", path=".env"),  # the call itself, not the contents
+def test_only_events_naming_sensitive_files_are_dropped():
+    events = [ev(1, "Read .env", "tool_call", call_id="c1", path=".env"),
               ev(2, "Read src/app.py", "tool_call", call_id="c2", path="src/app.py"),
               ev(3, "print('hi')", "tool_result", call_id="c2", path="src/app.py"),
-              ev(4, "Edit src/app.py", "file_edit", call_id="c3", path="src/app.py")]
-    assert [e.text for e in redact(events, judge()).events] == [e.text for e in events]
+              ev(4, "Edit src/app.py", "file_edit", call_id="c3", path="src/app.py"),
+              ev(5, "I will not open .env", "assistant_message")]
+    assert [e.text for e in redact(events, judge()).events] == ["[REDACTED:sensitive_file]"] + [
+        e.text for e in events[1:]]
 
 
 def test_result_of_a_patch_that_touched_a_sensitive_file_is_dropped():
@@ -210,7 +213,7 @@ def test_final_scan_applies_clearance_to_paths():
 
 def test_result_is_dropped_when_any_edit_of_its_call_touched_a_sensitive_file():
     # A multi-file patch arrives as one file_edit per file, all with the same call_id.
-    env_edit = ev(1, "apply_patch *** Update File: .env\n+DB_PASSWORD=hunter2hunter2", kind="file_edit",
+    env_edit = ev(1, f"apply_patch *** Update File: .env\n+DB_PASSWORD={PASSWORD}", kind="file_edit",
                   call_id="c1", path=".env")
     app_edit = ev(2, "apply_patch *** Update File: src/app.py\n+x = 1", kind="file_edit", call_id="c1",
                   path="src/app.py")
@@ -218,3 +221,26 @@ def test_result_is_dropped_when_any_edit_of_its_call_touched_a_sensitive_file():
                 path="src/app.py")
     out = redact([env_edit, app_edit, result], judge(0.05)).events
     assert [e.text for e in out] == ["[REDACTED:sensitive_file]", app_edit.text, "[REDACTED:sensitive_file]"]
+
+
+def test_call_that_writes_a_sensitive_file_is_dropped():
+    call = ev(1, f'Bash {{"command": "cat > .env <<EOF\\nDB_PASSWORD={PASSWORD}\\nEOF"}}', kind="tool_call",
+              call_id="c1")
+    out = redact([call, ev(2, "done", kind="tool_result", call_id="c1")], judge(0.05)).events
+    assert [e.text for e in out] == ["[REDACTED:sensitive_file]", "[REDACTED:sensitive_file]"]
+
+
+def test_patch_that_renames_a_file_to_a_sensitive_name_is_dropped():
+    edit = ev(1, f"exec *** Update File: config.example\n*** Move to: .env\n+DB_PASSWORD={PASSWORD}",
+              kind="file_edit", call_id="c1", path="config.example")
+    assert redact([edit], judge(0.05)).events[0].text == "[REDACTED:sensitive_file]"
+
+
+def test_search_result_lines_from_sensitive_files_are_dropped():
+    call = ev(1, 'Grep {"pattern": "PASSWORD", "output_mode": "content"}', kind="tool_call", call_id="c1")
+    result = ev(2, f"src/db.py:12:password = os.environ['DB_PASSWORD']\n.env:3:DB_PASSWORD={PASSWORD}\n"
+                   f"config/.env.local:1:API_TOKEN={PASSWORD}", kind="tool_result", call_id="c1")
+    out = redact([call, result], judge(0.05)).events
+    assert out[0].text == call.text
+    assert out[1].text == ("src/db.py:12:password = os.environ['DB_PASSWORD']\n"
+                           "[REDACTED:sensitive_file]\n[REDACTED:sensitive_file]")

@@ -1,7 +1,8 @@
 """All SQL in Session Relay. Stores, replaces, removes, searches and fetches handoffs.
 
 Rules (spec §7, §9; plan D4, D9):
-  - one row per (tool, session_id); publishing again replaces it and keeps its id
+  - one row per (tool, session_id); publishing again replaces it and keeps its id,
+    unless the stored capture is newer
   - only the relay that first published a row may replace or remove it
   - each handoff gets one embedding, built from its title, goal, summary and claims;
     searches embed the query with the same embedder
@@ -46,23 +47,43 @@ class HandoffStore:
             db.execute(sql.replace("{dimensions}", str(self.embedder.dimensions)))
 
     def publish(self, record: HandoffRecord, evidence: list[Event]) -> str:
-        """Save a handoff and return its id. Raises NotOwner if another relay owns this session."""
+        """Save a handoff and return its id. Raises NotOwner if another relay owns this session.
+
+        Captures of one session can finish out of order, so a record replaces the stored one
+        only when its capture_version is the same or newer; an older one leaves the row as it
+        is. Two first publishes of one session at once are safe: the insert does nothing on
+        conflict, and the loser then takes the replace path.
+        """
         embedding = self.embedder.embed([_embedding_text(record)])[0]
         source = record.source
+        values = (
+            record.owner_relay_id, record.capture_version, record.repo.remote, source.author,
+            record.repo.captured_at, Jsonb(record.model_dump(mode="json")), embedding,
+        )
         with self._connect() as db:
-            existing = db.execute(
-                "SELECT id, owner_relay_id FROM handoffs WHERE tool = %s AND session_id = %s FOR UPDATE",
-                (source.tool, source.session_id),
-            ).fetchone()
-            if existing and existing["owner_relay_id"] != record.owner_relay_id:
-                raise NotOwner(f"{source.tool} session {source.session_id} belongs to another relay")
-
-            handoff_id = str(existing["id"]) if existing else str(uuid.uuid4())
-            values = (
-                record.owner_relay_id, record.capture_version, record.repo.remote, source.author,
-                record.repo.captured_at, Jsonb(record.model_dump(mode="json")), embedding,
-            )
-            if existing:
+            while True:
+                inserted = db.execute(
+                    """INSERT INTO handoffs (owner_relay_id, capture_version, repo_remote, author, captured_at,
+                           record, embedding, id, tool, session_id)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (tool, session_id) DO NOTHING RETURNING id""",
+                    (*values, str(uuid.uuid4()), source.tool, source.session_id),
+                ).fetchone()
+                if inserted:
+                    handoff_id = str(inserted["id"])
+                    break
+                existing = db.execute(
+                    """SELECT id, owner_relay_id, capture_version FROM handoffs
+                       WHERE tool = %s AND session_id = %s FOR UPDATE""",
+                    (source.tool, source.session_id),
+                ).fetchone()
+                if existing is None:
+                    continue  # removed between the two statements; insert again
+                if existing["owner_relay_id"] != record.owner_relay_id:
+                    raise NotOwner(f"{source.tool} session {source.session_id} belongs to another relay")
+                handoff_id = str(existing["id"])
+                if existing["capture_version"] > record.capture_version:
+                    return handoff_id  # a newer capture is already published
                 db.execute(
                     """UPDATE handoffs SET owner_relay_id = %s, capture_version = %s, repo_remote = %s,
                            author = %s, captured_at = %s, record = %s, embedding = %s WHERE id = %s""",
@@ -70,13 +91,7 @@ class HandoffStore:
                 )
                 db.execute("DELETE FROM handoff_files WHERE handoff_id = %s", (handoff_id,))
                 db.execute("DELETE FROM evidence_events WHERE handoff_id = %s", (handoff_id,))
-            else:
-                db.execute(
-                    """INSERT INTO handoffs (owner_relay_id, capture_version, repo_remote, author, captured_at,
-                           record, embedding, id, tool, session_id)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                    (*values, handoff_id, source.tool, source.session_id),
-                )
+                break
 
             paths = sorted({f.path for f in record.handoff.files})
             with db.cursor() as cursor:
