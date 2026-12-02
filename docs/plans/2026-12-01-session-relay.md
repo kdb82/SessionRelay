@@ -269,7 +269,7 @@ def changed_since(cwd: Path, remote: str | None, commit: str | None,
 ### Task 4: Adapter interface and Claude Code adapter
 
 **Files:**
-- Create: `src/relay/local/adapters/__init__.py`, `src/relay/local/adapters/base.py`, `src/relay/local/adapters/claude_code.py`, `tests/fixtures/claude_code/basic.jsonl`
+- Create: `src/relay/local/adapters/__init__.py`, `src/relay/local/adapters/base.py`, `src/relay/local/adapters/claude_code.py`, `tests/fixtures/claude_code/<session-id>.jsonl`
 - Test: `tests/local/test_claude_code_adapter.py`
 
 **Consumes:** `Event`, `CapturedSession`, `read_repo`.
@@ -293,7 +293,7 @@ class ClaudeCodeAdapter:
     def __init__(self, root: Path = Path.home() / ".claude" / "projects")
 ```
 
-Mapping (§5.1): `text` block in a `user` line → `user_message`; in an `assistant` line → `assistant_message`; `thinking` → `reasoning`; `tool_use` → `tool_call` (or `file_edit` when the tool is Edit, Write or NotebookEdit); `tool_result` → `tool_result` with the `call_id` and `path` of its `tool_use`. Skip every other line type and every line with `isSidechain: true` (D5). IDs are `e0001`, `e0002`, … in file order. Models come from `message.model` on assistant lines.
+Mapping (§5.1): `text` block in a `user` line → `user_message`; in an `assistant` line → `assistant_message`; `thinking` → `reasoning`; `tool_use` → `tool_call` (or `file_edit` when the tool is Edit, Write or NotebookEdit); `tool_result` → `tool_result` with the `call_id` and `path` of its `tool_use`. Skip every other line type, every line with `isSidechain: true` (D5) and every line with `isMeta: true` (injected context). `message.content` can also be a plain string. IDs are `e0001`, `e0002`, … in file order. Models come from `message.model` on assistant lines.
 
 - [ ] **Step 1:** Open one real transcript under `~/.claude/projects/` and confirm the line shapes in §5.1 still hold. Build `basic.jsonl` by hand from it: about 12 lines covering every mapped block type, one bookkeeping line, one sidechain line. Use made-up content, no real data.
 - [ ] **Step 2:** Write failing tests:
@@ -315,11 +315,13 @@ Mapping (§5.1): `text` block in a `user` line → `user_message`; in an `assist
 ### Task 5: Codex adapter
 
 **Files:**
-- Create: `src/relay/local/adapters/codex.py`, `tests/fixtures/codex/basic.jsonl`
+- Create: `src/relay/local/adapters/codex.py`, `tests/fixtures/codex/rollout-<timestamp>-<id>.jsonl`
 - Modify: `src/relay/local/adapters/base.py` (`get_adapter` returns it for `"codex"`)
 - Test: `tests/local/test_codex_adapter.py`
 
 **Produces:** `class CodexAdapter: def __init__(self, root: Path = Path.home() / ".codex" / "sessions")`, satisfying `Adapter`.
+
+(Task 5 as built: the real coding tool is `exec`, and file edits are `apply_patch` text inside it, so any call whose input holds a patch becomes a `file_edit`. User messages also carry injected context, filtered by their `content_item_kinds` label. Details are in the comment at the top of `codex.py`.)
 
 Mapping (§5.1): `response_item` of type `message` → `user_message` or `assistant_message` by role; `reasoning` → `reasoning`, using the readable summary when present and skipping the item when only `encrypted_content` exists; `custom_tool_call` → `tool_call` (or `file_edit` for the patch tool); `custom_tool_call_output` → `tool_result`. Skip `event_msg`. `cwd` and session ID come from `session_meta`, models from `turn_context.model`. `find(cwd)` scans rollout files and keeps those whose `session_meta.cwd` equals `cwd`.
 
@@ -622,7 +624,7 @@ Each class does one thing: send `system` and `user` to its provider with `Handof
   - `test_provider_error_becomes_distill_error` for each (Review Focus 4).
   - `test_invalid_reply_becomes_distill_error` for each: the stub returns JSON missing `status`.
   - `test_name_format`: `OpenAIDistiller(key, "m").name == "openai:m"`.
-- [ ] **Step 3:** Write the swap test (§11), marked `live`: distill `tests/fixtures/claude_code/basic.jsonl` and `tests/fixtures/codex/basic.jsonl` with both classes; all four results validate as `Handoff` and every cited ID exists in the input.
+- [ ] **Step 3:** Write the swap test (§11), marked `live`: distill `tests/fixtures/claude_code/<session-id>.jsonl` and `tests/fixtures/codex/rollout-<timestamp>-<id>.jsonl` with both classes; all four results validate as `Handoff` and every cited ID exists in the input.
 - [ ] **Step 4:** Run `uv run pytest tests/local/test_distillers.py -v`. Expected: FAIL.
 - [ ] **Step 5:** Implement both classes.
 - [ ] **Step 6:** Run the tests. Expected: PASS. With the user's go-ahead and both API keys set, run `uv run pytest -m live tests/live/test_swap.py -v`.

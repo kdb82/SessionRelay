@@ -29,6 +29,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-m 'not live and not db'"
 markers = [
     "live: calls a real paid API (OpenAI, Anthropic or TypeSafe); opt-in with -m live",

@@ -1,38 +1,16 @@
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from relay.local.git import changed_since, normalize_remote, read_repo
+from tests.conftest import git
 
 FAKE_TOKEN = "ghp_" + "Ab1" * 6
 
 
-@pytest.fixture(autouse=True)
-def isolated_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Keep the developer's own git config (signing, hooks, names) out of these tests."""
-    empty = tmp_path / "empty.gitconfig"
-    empty.write_text("")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-
-
-def git(repo: Path, *args: str) -> str:
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
-
-
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
-    path = tmp_path / "repo"
-    path.mkdir()
-    git(path, "init", "-q", "-b", "main")
-    git(path, "config", "user.name", "Test Author")
-    git(path, "config", "user.email", "test@example.com")
-    (path / "a.py").write_text("a = 1\n")
-    (path / "b.py").write_text("b = 1\n")
-    git(path, "add", ".")
-    git(path, "commit", "-q", "-m", "init")
-    return path
+def repo(tmp_path: Path, make_repo) -> Path:
+    return make_repo(tmp_path / "repo")
 
 
 def test_read_repo_outside_git(tmp_path: Path):
