@@ -1014,3 +1014,10 @@ Changes from the tasks above, made while building:
 
 - **Task 5 / Task 8:** a Codex patch that touches several files becomes one `file_edit` per file, each with its own path. Before this, only the first file's path was kept, so a `.env` section inside a larger patch was not dropped. The redactor now drops a tool result if any event of its call touched a sensitive file.
 - Mutation testing with mutmut found and closed test gaps across every module. The survivors left are equivalent (case-insensitive SQL, header names and paths on macOS, `ensure_ascii=None`) or arbitrary literals (timeouts, error-body lengths).
+
+## Notes from building Phase 5 (2026-12-02)
+
+- **Task 16:** `ServiceClient` and `build_server` take an optional keyword argument for their dependency (`http=` and `adapter=`), the same way `TypeSafeJev` takes `http=`, so tests pass fakes through the real interface. The client is tested against the real service app with an in-memory store, which now lives in `tests/fakes.py`. A successful publish also keeps the record locally. `start_capture` passes `RELAY_HOME` to the background process so it uses the same store, and marks the capture failed if the process can't start.
+- **Task 17:** `relay-mcp` takes its folder from `CLAUDE_PROJECT_DIR` (set by Claude Code), falling back to the working directory, which Codex sets to the session folder. The local `get_handoff` description adds one sentence about freshness to the shared one. The freshness value is stored under the `freshness` key without repeating the word. A tool call without a `session_id` that matches several sessions returns the list as normal text, not an error.
+- **Task 18:** Codex has `SessionStart`, `SessionEnd` and `PreCompact` hooks, so `hooks_available` is true for both tools. Codex hooks need the user's trust, and its MCP servers get a filtered environment, so the README's Codex block passes the API key names through `env_vars`. Verified behavior is in `README.md`.
+- **Follow-up:** the Codex adapter doesn't read compressed `.jsonl.zst` rollouts (older than about 7 days).

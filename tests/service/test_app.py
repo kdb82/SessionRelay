@@ -10,57 +10,9 @@ from relay.common.reference import HEADER
 from relay.service.app import PORT, build_mcp_server, create_app, main
 from relay.service.embeddings import EmbeddingError
 from relay.service.store import NotFound, NotOwner
-from tests.fakes import make_handoff
+from tests.fakes import HANDOFF_ID, MemoryStore, make_record
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
-HANDOFF_ID = "11111111-1111-1111-1111-111111111111"
-
-
-def make_record(owner: str = "relay-a") -> HandoffRecord:
-    return HandoffRecord(
-        schema_version=1, handoff=make_handoff(), unverified=[], claim_confidence={},
-        repo=RepoInfo(remote="github.com/o/n", branch="main", commit=None, captured_at=NOW),
-        source=SourceInfo(tool="codex", session_id="s1", models=[], author="Ana", started_at=NOW, ended_at=NOW),
-        distiller="fake:model", capture_version=1, usage={}, owner_relay_id=owner, diagnostics=[],
-    )
-
-
-class MemoryStore:
-    """Stands in for HandoffStore: same methods, kept in a dict."""
-
-    def __init__(self):
-        self.records: dict[str, HandoffRecord] = {}
-        self.events: dict[str, list[Event]] = {}
-        self.search_calls: list[tuple] = []
-
-    def publish(self, record, evidence):
-        for handoff_id, existing in self.records.items():
-            if existing.source.session_id == record.source.session_id:
-                if existing.owner_relay_id != record.owner_relay_id:
-                    raise NotOwner("other relay")
-        self.records[HANDOFF_ID], self.events[HANDOFF_ID] = record, evidence
-        return HANDOFF_ID
-
-    def unpublish(self, tool, session_id, owner_relay_id):
-        record = self.records.get(HANDOFF_ID)
-        if record is None:
-            raise NotFound("none")
-        if record.owner_relay_id != owner_relay_id:
-            raise NotOwner("other relay")
-        del self.records[HANDOFF_ID]
-
-    def search(self, query, files, repo, limit=10):
-        self.search_calls.append((query, files, repo, limit))
-        return [SearchResult(id=HANDOFF_ID, title="Add retry", goal="g", status="done", summary_line="s",
-                             author="Ana", date=NOW, score=0.9)]
-
-    def get(self, handoff_id):
-        if handoff_id not in self.records:
-            raise NotFound(handoff_id)
-        return self.records[handoff_id]
-
-    def evidence(self, handoff_id, event_ids):
-        return [e for e in self.events.get(handoff_id, []) if e.id in event_ids]
 
 
 @pytest.fixture
