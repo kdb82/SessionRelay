@@ -176,3 +176,55 @@ def test_fake_jev_records_requests():
     assert fake.ask({"event": "x"}, QUESTIONS) == {"decision": 0.1, "finding": 0.6}
     assert fake.requests == [({"event": "x"}, QUESTIONS)]
     assert fake.requests_made == 1
+
+
+OK_REPLY = {"model": "jev-1.14.0", "answers": {"decision": {"type": "noul", "noul": 0.25},
+                                               "finding": {"type": "noul", "noul": 0.75}},
+            "usage": {"input_tokens": 100, "output_tokens": 4}}
+
+
+def jev_replying(replies: list[httpx.Response], waits: list[float]) -> TypeSafeJev:
+    """A Jev whose server gives `replies` in order, and whose waits are recorded instead of slept."""
+    remaining = iter(replies)
+    http = httpx.Client(transport=httpx.MockTransport(lambda request: next(remaining)))
+    return TypeSafeJev("test-key", "jev-1.14.0", http=http, sleep=waits.append)
+
+
+def test_rate_limited_or_overloaded_request_is_retried_after_a_growing_wait():
+    waits: list[float] = []
+    jev = jev_replying([httpx.Response(429), httpx.Response(529), httpx.Response(200, json=OK_REPLY)], waits)
+    assert jev.ask({"event": "x"}, QUESTIONS) == {"decision": 0.25, "finding": 0.75}
+    assert waits == [1.0, 2.0]
+    assert (jev.requests_made, jev.tokens_used) == (1, 104)
+
+
+def test_retry_waits_as_long_as_the_retry_after_header_says():
+    waits: list[float] = []
+    jev = jev_replying([httpx.Response(429, headers={"retry-after": "7"}), httpx.Response(200, json=OK_REPLY)], waits)
+    jev.ask({"event": "x"}, QUESTIONS)
+    assert waits == [7.0]
+
+
+def test_retry_after_that_is_not_a_number_of_seconds_is_ignored():
+    waits: list[float] = []
+    replies = [httpx.Response(429, headers={"retry-after": "Mon, 07 Dec 2026 10:00:00 GMT"}),
+               httpx.Response(200, json=OK_REPLY)]
+    jev_replying(replies, waits).ask({"event": "x"}, QUESTIONS)
+    assert waits == [1.0]
+
+
+def test_gives_up_on_a_rate_limit_after_five_tries():
+    waits: list[float] = []
+    jev = jev_replying([httpx.Response(429, text="slow down")] * 6, waits)
+    with pytest.raises(JevError, match="^HTTP 429: slow down$"):
+        jev.ask({"event": "x"}, QUESTIONS)
+    assert waits == [1.0, 2.0, 4.0, 8.0]
+    assert jev.requests_made == 0
+
+
+def test_other_failures_are_not_retried():
+    waits: list[float] = []
+    jev = jev_replying([httpx.Response(500, text="broken"), httpx.Response(200, json=OK_REPLY)], waits)
+    with pytest.raises(JevError, match="^HTTP 500: broken$"):
+        jev.ask({"event": "x"}, QUESTIONS)
+    assert waits == []

@@ -23,8 +23,8 @@ class FakeJev:
         self.requests_made = 0
 
     def ask(self, state: dict, questions: dict[str, Question]) -> dict[str, float]:
-        self.requests.append((state, questions))
-        self.requests_made += 1
+        self.requests.append((state, questions))  # the count is read from it: += is not safe across threads
+        self.requests_made = len(self.requests)
         return {qid: self._answer(state, qid, q) for qid, q in questions.items()}
 
 

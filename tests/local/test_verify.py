@@ -1,8 +1,11 @@
 import re
+import threading
+import time
 from datetime import UTC, datetime
 
 from relay.common.events import Event
 from relay.common.models import CommandRun, DeadEnd, Decision, FileTouched, Finding, OpenTask
+from relay.local import parallel
 from relay.local.judge import REPLACED_AT, SUPPORT_MIN, Judge
 from relay.local.verify import verify
 from tests.fakes import FakeDistiller, FakeJev, make_handoff
@@ -76,11 +79,13 @@ def test_rewrite_to_nothing_goes_to_unverified():
     assert result.unverified[0].claim == claim
 
 
-def test_replaced_decision_is_removed_not_unverified():
+def test_replaced_decision_leaves_the_handoff_and_is_kept_with_its_label():
     decision = Decision(what="Use a fixed delay", why="Simple", evidence=["e0002"])
     distiller = FakeDistiller([])
     result = verify(make_handoff(decisions=[decision]), KEPT, jev(replaced=0.8), distiller)
-    assert result.handoff.decisions == [] and result.unverified == []
+    assert result.handoff.decisions == [] and result.claim_confidence == {}
+    # Kept apart with why it is not current and how well its evidence supported it (plan D33).
+    assert [(u.kind, u.claim, u.reason, u.support) for u in result.unverified] == [("decision", decision, "replaced", 0.9)]
     assert len(result.diagnostics) == 1 and "Use a fixed delay" in result.diagnostics[0]
     assert distiller.requests == []
 
@@ -144,6 +149,48 @@ def test_support_is_asked_about_the_claim_with_cited_events_in_session_order():
 from relay.common.models import HandoffRecord, RepoInfo, SourceInfo, UnverifiedClaim  # noqa: E402
 from relay.local.verify import verify_increment  # noqa: E402
 
+def test_claims_of_every_kind_are_checked_side_by_side(monkeypatch):
+    monkeypatch.setattr(parallel, "WORKERS", 3)
+    together = threading.Barrier(3, timeout=5)  # breaks unless three support checks are in flight at once
+
+    def answer(state, qid, question):
+        if qid == "supported":
+            together.wait()
+            return 0.9
+        return 0.1
+
+    handoff = make_handoff(
+        decisions=[Decision(what="Use backoff", why="Load", evidence=["e0002"])],
+        dead_ends=[DeadEnd(approach="Fixed delay", why_dropped="Slow", evidence=["e0003"])],
+        findings=[Finding(fact="503 under load", evidence=["e0001"])],
+    )
+    result = verify(handoff, KEPT, Judge(FakeJev(answer)), FakeDistiller([]))
+    assert result.handoff == handoff
+    assert result.claim_confidence == {"decision:0": 0.9, "dead_end:0": 0.9, "finding:0": 0.9}
+
+
+def test_results_keep_the_claims_order_when_later_checks_finish_first(monkeypatch):
+    monkeypatch.setattr(parallel, "WORKERS", 6)
+    findings = [Finding(fact="f" * n, evidence=["e0001"]) for n in range(1, 7)]  # f, ff, ... ffffff
+    failing = {1, 3, 5}
+
+    def answer(state, qid, question):
+        if qid != "supported":
+            return 0.1
+        length = len(state["claim"]) - len("Finding: ")
+        time.sleep(0.01 * (6 - length))  # the earliest claim answers last
+        return 0.2 if length in failing else 0.9
+
+    def rewrite(request):  # the rewrite returns the claim unchanged, so it fails again
+        return make_handoff(findings=[Finding.model_validate_json(request.user.split("\n")[1])])
+
+    result = verify(make_handoff(findings=findings), KEPT, Judge(FakeJev(answer)), FakeDistiller(rewrite))
+    assert [f.fact for f in result.handoff.findings] == ["ff", "ffff", "ffffff"]
+    assert [u.claim.fact for u in result.unverified] == ["f", "fff", "fffff"]
+    sizes = [usage.input_tokens for usage in result.retry_usage]
+    assert len(sizes) == 3 and sizes == sorted(sizes)  # one rewrite per failed claim, in the claims' order
+
+
 OLD_DECISION = Decision(what="Use backoff", why="Load", evidence=["e0002"])
 OLD_DEAD_END = DeadEnd(approach="Cron retry", why_dropped="Too slow", evidence=["e0003"])
 OLD_FINDING = Finding(fact="503 under load", evidence=["e0001"])
@@ -180,6 +227,9 @@ def test_earlier_decision_replaced_by_a_new_event_is_removed():
     assert result.handoff.decisions == []
     assert result.diagnostics == ["removed a decision a later event replaced: Use backoff"]
     assert result.claim_confidence == {"dead_end:0": 0.85, "finding:0": 0.75}
+    # It joins the earlier unverified claims, with the support it was verified at.
+    assert result.unverified == [
+        OLD_UNVERIFIED, UnverifiedClaim(kind="decision", claim=OLD_DECISION, reason="replaced", support=0.95)]
     assert result.handoff.dead_ends == [OLD_DEAD_END]  # dead ends and findings are never "replaced"
 
 
@@ -210,6 +260,24 @@ def test_new_claim_may_cite_an_earlier_event_but_not_an_unknown_one():
     assert result.unverified[-1].reason == "citation"
 
 
+def test_new_claims_in_a_later_capture_are_checked_side_by_side(monkeypatch):
+    monkeypatch.setattr(parallel, "WORKERS", 2)
+    together = threading.Barrier(2, timeout=5)
+
+    def answer(state, qid, question):
+        if qid == "supported":
+            together.wait()
+            return 0.9
+        return 0.1
+
+    update = make_handoff(
+        decisions=[Decision(what="Add jitter", why="Thundering herd", evidence=["e0006"])],
+        findings=[Finding(fact="Jitter spreads retries", evidence=["e0007"])],
+    )
+    result = verify_increment(previous_record(), update, KEPT, NEW_KEPT, Judge(FakeJev(answer)), FakeDistiller([]))
+    assert result.handoff.decisions[-1].what == "Add jitter" and result.handoff.findings[-1].fact == "Jitter spreads retries"
+
+
 def test_no_new_kept_events_asks_jev_nothing():
     calls: list = []
     result = verify_increment(previous_record(), make_handoff(), KEPT[:5], [], jev(calls=calls), FakeDistiller([]))
@@ -235,12 +303,14 @@ def test_earlier_finding_contradicted_by_a_new_event_is_removed():
     assert result.handoff.dead_ends == [OLD_DEAD_END] and result.handoff.decisions == [OLD_DECISION]
     assert result.diagnostics == ["removed a finding a later event contradicted: 503 under load"]
     assert result.claim_confidence == {"decision:0": 0.95, "dead_end:0": 0.85}
+    assert result.unverified[1:] == [UnverifiedClaim(kind="finding", claim=OLD_FINDING, reason="outdated", support=0.75)]
 
 
 def test_earlier_dead_end_that_new_events_revive_is_removed():
     result = verify_increment(previous_record(), make_handoff(), KEPT, NEW_KEPT, outdated_jev({"Cron retry"}), FakeDistiller([]))
     assert result.handoff.dead_ends == [] and result.handoff.findings == [OLD_FINDING]
     assert result.diagnostics == ["removed a dead end a later event contradicted: Cron retry"]
+    assert result.unverified[1:] == [UnverifiedClaim(kind="dead_end", claim=OLD_DEAD_END, reason="outdated", support=0.85)]
 
 
 def test_earlier_findings_and_dead_ends_are_checked_in_one_request_against_the_new_events():
@@ -263,6 +333,29 @@ def test_claim_repeated_from_an_earlier_capture_is_not_added_again():
     assert result.handoff.findings == [OLD_FINDING, fresh]
     assert [u.claim for u in result.unverified] == [OLD_UNVERIFIED.claim]
     assert [state["claim"] for qid, state, _ in calls if qid == "supported"] == ["Finding: Jitter spreads retries"]
+
+
+def test_claim_that_returns_after_being_overturned_is_checked_and_added_again():
+    """Only a claim that failed verification counts as "said before". One a later event overturned
+    can become true again, so it is not skipped."""
+    dropped = UnverifiedClaim(kind="decision", claim=Decision(what="Use a fixed delay", why="Simple", evidence=["e0003"]),
+                              reason="replaced", support=0.9)
+    stale = UnverifiedClaim(kind="finding", claim=Finding(fact="Nothing is deployed", evidence=["e0003"]),
+                            reason="outdated", support=0.9)
+    previous = previous_record().model_copy(update={"unverified": [OLD_UNVERIFIED, dropped, stale]})
+    back = Decision(what="Use a fixed delay", why="Jitter broke the tests", evidence=["e0007"])
+    again = Finding(fact="Nothing is deployed", evidence=["e0008"])
+    update = make_handoff(decisions=[back], findings=[again, Finding(fact="Maybe DNS", evidence=["e0007"])])
+    result = verify_increment(previous, update, KEPT, NEW_KEPT, outdated_jev(set()), FakeDistiller([]))
+    assert result.handoff.decisions == [OLD_DECISION, back]
+    assert result.handoff.findings == [OLD_FINDING, again]  # "Maybe DNS" failed before and is still skipped
+    assert result.unverified == [OLD_UNVERIFIED, dropped, stale]
+
+
+def test_earlier_claim_with_no_recorded_support_is_kept_without_one():
+    previous = previous_record().model_copy(update={"claim_confidence": {}})
+    result = verify_increment(previous, make_handoff(), KEPT, NEW_KEPT, jev(replaced=REPLACED_AT), FakeDistiller([]))
+    assert result.unverified[1:] == [UnverifiedClaim(kind="decision", claim=OLD_DECISION, reason="replaced", support=None)]
 
 
 # --- one request for many decisions ------------------------------------------------------
@@ -367,7 +460,7 @@ def test_finding_a_later_event_contradicts_is_removed_in_a_full_capture():
     result = verify(make_handoff(findings=[stale, fresh], dead_ends=[CRON]), KEPT,
                     outdated_jev({"Nothing is deployed yet"}), FakeDistiller([]))
     assert result.handoff.findings == [fresh] and result.handoff.dead_ends == [CRON]
-    assert result.unverified == []  # removed, like a replaced decision: not offered as unverified
+    assert [(u.kind, u.claim, u.reason, u.support) for u in result.unverified] == [("finding", stale, "outdated", 0.9)]
     assert result.diagnostics == ["removed a finding a later event contradicted: Nothing is deployed yet"]
     assert result.claim_confidence == {"dead_end:0": 0.9, "finding:0": 0.9}
 
@@ -376,6 +469,7 @@ def test_dead_end_a_later_event_revives_is_removed_in_a_full_capture():
     result = verify(make_handoff(dead_ends=[CRON], findings=[OLD_FINDING]), KEPT, outdated_jev({"Cron retry"}), FakeDistiller([]))
     assert result.handoff.dead_ends == [] and result.handoff.findings == [OLD_FINDING]
     assert result.diagnostics == ["removed a dead end a later event contradicted: Cron retry"]
+    assert result.unverified == [UnverifiedClaim(kind="dead_end", claim=CRON, reason="outdated", support=0.9)]
 
 
 def test_contradiction_exactly_at_the_threshold_removes_the_claim_in_a_full_capture():

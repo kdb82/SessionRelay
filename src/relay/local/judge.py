@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from relay.common.events import Event, estimate_tokens
 from relay.common.models import Decision
 from relay.local.jev import MAX_QUESTION_TOKENS, MAX_REQUEST_TOKENS, Jev, Question
+from relay.local.parallel import run_all
 
 KEEP_AT = 0.3             # trim keeps an event if any of its questions reaches this
 SECRET_CLEAR_BELOW = 0.3  # an unclear token is cleared only below this
@@ -173,8 +174,9 @@ class Judge:
         Jev reads a request's events once however many questions go with them, so items share
         requests (plan D24). Every window of events is sent once for the items that came before
         all of it, and an item that starts inside a window is asked about the rest of that
-        window, together with any others that start at the same event."""
-        highest = [0.0] * len(asks)
+        window, together with any others that start at the same event. No request depends on
+        another's answer, so they are sent side by side (plan D36)."""
+        requests: list[tuple[dict, dict[str, Question], list[int]]] = []
         window_start = 0
         for window in _batches(events, _event_view, _STATE_BUDGET - _CLAIMS_BUDGET, 200):
             window_end = window_start + len(window)
@@ -186,10 +188,15 @@ class Judge:
                 later = [_event_view(e) | {"id": e.id} for e in events[first:window_end]]
                 for batch in _batches(indexes, lambda i: view(asks[i][0]), _CLAIMS_BUDGET, _CLAIMS_PER_REQUEST):
                     state = {"about": _SESSION_NOTE, key: {f"{name}{i}": view(asks[i][0]) for i in batch}, "later_events": later}
-                    answers = self.jev.ask(state, {f"{question_id}{i}": question(asks[i][0]) for i in batch})
-                    for i in batch:
-                        highest[i] = max(highest[i], answers[f"{question_id}{i}"])
+                    requests.append((state, {f"{question_id}{i}": question(asks[i][0]) for i in batch}, batch))
             window_start = window_end
+
+        highest = [0.0] * len(asks)
+        replies = run_all([lambda state=state, questions=questions: self.jev.ask(state, questions)
+                           for state, questions, _ in requests])
+        for (_, _, batch), answers in zip(requests, replies):
+            for i in batch:
+                highest[i] = max(highest[i], answers[f"{question_id}{i}"])
         return highest
 
     def same_point(self, a: str, b: str) -> float:

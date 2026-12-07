@@ -1,10 +1,12 @@
 import json
+import threading
 from datetime import UTC, datetime
 
 import pytest
 
 from relay.common.events import Event, estimate_tokens
 from relay.common.models import Decision
+from relay.local import parallel
 from relay.local.jev import MAX_QUESTION_TOKENS, MAX_REQUEST_TOKENS, JevError, Question
 from relay.local.judge import _CLAIMS_BUDGET, _REQUEST_BUDGET, _STATE_BUDGET, KEEP_AT, Judge, MaskedCandidate
 from tests.fakes import FakeJev
@@ -367,6 +369,19 @@ def test_replaced_shows_each_decision_only_the_events_after_its_start():
     ]
     assert [sorted(state["decisions"]) for state, _ in fake.requests] == [["d0"], ["d1", "d2"], ["d3"]]
     assert ['"c"' in q.text for q in fake.requests[1][1].values()] == [False, True]  # rep1 is b, rep2 is c
+
+
+def test_requests_about_later_events_are_sent_side_by_side(monkeypatch):
+    monkeypatch.setattr(parallel, "WORKERS", 3)
+    together = threading.Barrier(3, timeout=5)  # breaks unless the three requests are in flight at once
+
+    def answer(state, qid, q):
+        together.wait()
+        return {"rep0": 0.1, "rep1": 0.8, "rep2": 0.3}[qid]
+
+    events = [event(n, "x") for n in range(1, 5)]
+    asks = [(decision("a"), 0), (decision("b"), 2), (decision("c"), 3)]  # three starts, so three requests
+    assert Judge(FakeJev(answer)).replaced(asks, events) == [0.1, 0.8, 0.3]
 
 
 def test_replaced_decision_with_no_later_events_is_not_asked_about():

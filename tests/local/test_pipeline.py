@@ -229,6 +229,7 @@ def test_earlier_decision_replaced_by_new_events_is_dropped_and_noted():
     assert [d.what for d in result.record.handoff.decisions] == ["Add jitter"]
     assert result.record.handoff.dead_ends == [dead_end]
     assert result.record.diagnostics == ["removed a decision a later event replaced: Use backoff"]
+    assert [(u.claim.what, u.reason) for u in result.record.unverified] == [("Use backoff", "replaced")]
 
 
 def test_no_new_events_spends_nothing_and_republishes_the_same_handoff():
@@ -358,6 +359,7 @@ def test_full_capture_drops_a_finding_a_later_event_contradicts():
                           relay_id="r", capture_version=1).record
     assert [f.fact for f in record.handoff.findings] == ["The service is live"]
     assert record.diagnostics == ["removed a finding a later event contradicted: Nothing is deployed yet"]
+    assert [(u.claim.fact, u.reason) for u in record.unverified] == [("Nothing is deployed yet", "outdated")]
 
 
 # --- unclear values the distiller composed are redacted, not a reason to fail ---------------

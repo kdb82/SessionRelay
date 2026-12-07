@@ -4,7 +4,15 @@ from pathlib import Path
 
 import pytest
 
+from relay.local import parallel
+
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(autouse=True)
+def one_call_at_a_time(monkeypatch: pytest.MonkeyPatch):
+    """Tests read the fakes' requests in order, so calls run one at a time unless a test asks for more."""
+    monkeypatch.setattr(parallel, "WORKERS", 1)
 
 
 @pytest.fixture(autouse=True)
