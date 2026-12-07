@@ -1255,6 +1255,44 @@ def run_capture(capture_id, store, *, judge, distiller, client, full=False) -> N
 - Found in that run: the distiller wrote two file paths (`tests/fixtures/claude_code/1111…5555.jsonl` and a Codex `rollout-…` name) by joining pieces that were harmless or already cleared on their own. The joined path is a new unclear token nobody cleared, so the final scan blocked the whole capture. Fixed by D26.
 - **D26. An unclear value the distiller wrote is redacted, not a failed capture.** Before the final scan, `redact_record(record, clearance) -> (record, changed fields)` in `local/redaction/` replaces every unclear hit in the record (`high_entropy`, `assigned_secret`) that Jev did not clear and code did not write (commit, session ID, relay ID) with `[REDACTED:<kind>]`, and the pipeline adds `redacted an unclear value in <field>` to diagnostics. A known secret format or an email in the record still blocks the publish, and so does any hit in evidence: those mean redaction missed something, and a silent fix would hide it. This narrows the spec's "any hit blocks" for one case, a value nobody judged, where the rule "when unsure, redact" already gives the answer. Cost: a redacted file path no longer matches the real path in `handoff_files`.
 - **Golden rerun after D26 (2026-12-07), Claude Code fixture.** The final scan no longer blocked: two composed paths were redacted and named in diagnostics. The test still failed, for a different reason: 9 of 15 expected claims matched, and the replaced-decision check scored 0.72 for "use the imported Codex MCP-integration session" against the handoff's decision to use the browser-extension session instead. The handoff is right there (it lists the MCP-integration session as a dead end); the match is wrong.
-- Open: a redacted path loses everything, not just the unclear part (`[REDACTED:high_entropy].jsonl`), because the token pattern includes `/`.
-- Open: the golden test's replaced-decision check gives a false match when the current decision names the choice it replaced. And the matched count moves between runs (11, then 9, of 15) because the distiller is not deterministic.
-- Open: on the Claude Code fixture the staleness check removed 10 of 31 findings. Most are counts that later runs superseded ("334 offline tests passed"), but a few are history that is still true ("committed as 538d951"). It errs toward leaving things out.
+- A redacted path lost everything, not just the unclear part (`[REDACTED:high_entropy].jsonl`), because the token pattern includes `/`. Fixed by D27.
+- The golden test's replaced-decision check gave a false match when the current decision names the choice it replaced. Fixed, see "Golden grading" below.
+- Open: the matched count moves between runs (11, then 9, of 15) because the distiller is not deterministic.
+- On the Claude Code fixture the staleness check removed 10 of 31 findings (addressed by D28). Most are counts that later runs superseded ("334 offline tests passed"), but a few are history that is still true ("committed as 538d951"). It errs toward leaving things out.
+
+## Three fixes after the golden rerun (added 2026-12-07)
+
+- **D27. A file path in the handoff is judged one name at a time.** In `handoff.files[].path` only, `redact_record` and `final_scan` look for unclear values inside each folder or file name instead of across the whole path. A path joined from harmless names is published as written, and one unclear name costs only that name (`logs/runs/[REDACTED:high_entropy].json`). A name is also clear if it is part of a path Jev cleared, because that path is already published in the evidence. Known secret formats are still looked for across the whole path and still block. Everywhere else, including evidence paths and a path written inside ordinary text, a token is judged whole as before: a secret with `/` in it must not be released in pieces.
+- **D28. The staleness check asks whether a later event changed what the claim describes.** `Judge.outdated` asked whether a later event shows a claim "is wrong or no longer true". Jev also said yes to records of what happened, such as an earlier test count once a later run printed a different one. The question now asks whether a later event changes what the claim describes, and its `false_when` says a record of something done or measured still holds when later ones follow it. The threshold is unchanged (`REPLACED_AT`).
+- **Golden grading: a replaced decision is compared with what replaced it.** A handoff decision fails the check when `same_point` puts it at or above `SUPPORT_MIN` against the replaced text and no lower than against the fixture's `replaced_by` text. `replaced_row` in `tests/live/test_golden.py` holds the rule, with offline tests in `tests/local/test_golden_grading.py`. The same pair of texts scored 0.66, 0.68 and 0.72 on three calls, so the old single bar at 0.7 also failed by chance.
+- **Probe on real Jev (2026-12-07, about 5 cents).** Old and new `outdated` wording were asked in the same requests over the kept events of both golden fixtures, at the 0.5 threshold:
+  - 11 records of what happened that an earlier run had removed (commits, test counts, a mutation run): the old wording removes 6, the new one 2.
+  - 6 statements a later event did change (written from the fixtures' replaced decisions): the old wording removes 5, the new one all 6.
+  - 30 findings and dead ends that an earlier run kept: the old wording removes 1, the new one 3, all three between 0.51 and 0.59.
+  - 9 made-up claims not used to choose the wording (two mistakes, two changed states, a reversed dead end, two records, two unaffected): the new wording gets all 9 right, the old one gets 2 wrong.
+  - Three other wordings did worse: asking only about a mistake, asking whether relying on the claim would mislead, and adding "or shows it was not so". A separate question, "is this claim only a record of something done", was not reliable enough to combine with.
+- Not verified: the golden test has not been rerun end to end since these changes. The saved handoffs from the last run were re-graded with the new replaced-decision check: all five replaced decisions pass, and each is caught when added back to the handoff.
+
+## Claims are listed and also written into their questions (added 2026-12-07)
+
+- **Found by an incremental capture of a long session through the MCP tool.** It ran (414 new events, about 4 minutes, about 8 cents), but its staleness check removed 21 of the 38 earlier dead ends and findings, most of them wrongly. Dead ends such as "Run Ruff with `uv run ruff check`" were removed although no new event mentions them.
+- **D29. In `replaced` and `outdated`, each decision or claim is listed in the state and also written into its own question.** Until now it was only listed, and the question named it by ID (`claims.c7`), up to 40 to a request. Asked that way, Jev's answer for every claim was higher, and unaffected claims crossed `REPLACED_AT`. Writing the claim only into the question, with no list in the state, inflates the answers as well. Only both together keep an unaffected claim low. The same earlier claims against the same 359 new events, removed at 0.5:
+
+  | How the claim is given | Removed, of 38 |
+  |---|---|
+  | Listed, named by ID, old wording (before D28) | 8 |
+  | Listed, named by ID, D28 wording | 17 |
+  | Written into the question only | 12 to 14 over three identical calls |
+  | Listed and written into the question | 3 to 4 over three calls |
+
+  Jev's answers barely move between identical calls (0.04 on average), so these differences are real. Why both are needed is not understood; it is a measured result, not a derived one.
+- **The final form on real Jev (2026-12-07):**
+  - This session: 4 of 38 earlier dead ends and findings removed, no dead end among them; two of the four are counts the new events did change. Of 20 earlier decisions, only the one that was in fact replaced is removed (0.83; every other is at 0.37 or below).
+  - Golden fixtures, `outdated`: all 6 statements a later event changed are removed (0.85 to 0.93); 3 of 11 records of what happened are removed (D28 alone: 2, the old wording: 6); 1 of 30 claims an earlier run kept is removed.
+  - Codex fixture, `replaced`: both replaced decisions are removed (0.93), none of the 9 current ones (0.12 or below).
+  - The 9 made-up claims: all right, no "keep" above 0.10 and no "remove" below 0.67.
+- D24's open question is answered in part: decisions sharing a request are judged well once each is also written into its question. The Claude Code fixture's `replaced` check was not rerun on its own.
+- The first cause is this one. A second, smaller one is particular to a session that develops Session Relay on its own transcript: new events quote earlier claims as test data labelled "stale" or "removed", and Jev can read that as the claim having changed.
+- Not done: the handoff published from that capture (version 5) still lacks the claims it removed. A `full=true` capture would rebuild it.
+- Cost of the live calls for this change: about 10 cents, TypeSafe only.
+
