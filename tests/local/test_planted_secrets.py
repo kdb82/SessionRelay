@@ -112,3 +112,36 @@ def test_no_planted_secret_leaves_the_machine(tool: str, tmp_path: Path):
         assert value not in sent_to_jev, f"{name} reached Jev"
         assert value not in sent_to_distiller, f"{name} reached the distiller"
         assert value not in published, f"{name} would be published"
+
+
+@pytest.mark.parametrize("tool", ["claude_code", "codex"])
+@pytest.mark.parametrize("seen_first", [2, 5, 6, 8])  # includes a split between a call and its result
+def test_no_planted_secret_leaves_the_machine_across_two_captures(tool: str, seen_first: int, tmp_path: Path):
+    """The same transcript captured in two steps: the first sees only the start, the second
+    continues from it. Nothing planted may leave the machine in either step, or be kept in
+    the checkpoint that carries state between them."""
+    from relay.local.pipeline import Previous
+
+    whole = read_session(tool, tmp_path)
+    early = whole.model_copy(update={"events": whole.events[:seen_first]})
+
+    def capture(session, version, previous=None):
+        jev = FakeJev(lambda state, qid, q: 0.1 if qid == "replaced" else 0.9)
+        distiller = FakeDistiller(lambda request: make_handoff(
+            decisions=[Decision(what=f"Step {version}", why="Needed", evidence=[session.events[-1].id])]))
+        result = run_pipeline(session, Judge(jev), distiller, relay_id="r" * 32, capture_version=version, previous=previous)
+        assert result.failure is None
+        sent = json.dumps([[state, {k: q.model_dump() for k, q in qs.items()}] for state, qs in jev.requests])
+        sent += " ".join(r.system + r.user for r in distiller.requests)
+        return result, sent
+
+    first, sent_first = capture(early, 1)
+    second, sent_second = capture(whole, 2, Previous(record=first.record, evidence=first.evidence, state=first.state))
+    assert second.mode == "incremental"
+
+    left_the_machine = sent_first + sent_second
+    stored = "".join(r.record.model_dump_json() + r.state.model_dump_json() + " ".join(e.model_dump_json() for e in r.evidence)
+                     for r in (first, second))
+    for name, value in SECRETS.items():
+        assert value not in left_the_machine, f"{name} reached Jev or the distiller"
+        assert value not in stored, f"{name} would be published or kept in the checkpoint"

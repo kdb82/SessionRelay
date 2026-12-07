@@ -47,6 +47,23 @@ evidence. Take the title, goal, status, summary and next step from the session a
 
 {_SHARED_RULES}"""
 
+INCREMENT_SYSTEM = f"""\
+You update a handoff as a coding-agent session continues, so a teammate's agent can pick up
+the work. The input is the handoff so far, as JSON, followed by the events that happened
+since it was written. Each event is shown as [<event ID> <kind>] followed by its text.
+
+Return a complete handoff:
+- title, goal, status, summary, next_step, open_tasks and open_questions describe the whole
+  session as it stands now. Start from the handoff so far and change what the new events
+  change; drop a task or question the new events settle.
+- decisions, dead_ends and findings hold ONLY what the new events add. Never repeat a claim
+  that is already in the handoff so far: those are kept for you. When a new event replaces an
+  earlier decision, record the new decision, and record the earlier approach as a dead end
+  with why it was dropped.
+- files, commands, constraints, gotchas and references hold what the new events add or change.
+
+{_SHARED_RULES}"""
+
 REWRITE_SYSTEM = f"""\
 You rewrite one claim from a handoff so that it says only what its cited events support.
 Return a handoff whose `{{list_name}}` list holds exactly one item: the rewritten claim,

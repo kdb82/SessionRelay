@@ -9,13 +9,20 @@ For each decision, dead end and finding:
   4. Currency (Jev), decisions only: did a later event replace it? If so it is removed,
      with no retry and no `unverified` entry, and the removal is noted in diagnostics.
 
+A later capture of the same session uses verify_increment (plan D20): claims verified
+earlier are kept exactly as they were, with no new support check; an earlier decision is
+removed only if Jev judges that one of the new events replaced it; and only the new claims
+go through steps 1 to 4.
+
 Jev and distiller errors are not caught here: they fail the whole capture.
 """
 
 from pydantic import BaseModel
 
 from relay.common.events import Event
-from relay.common.models import ClaimKind, DeadEnd, Decision, Finding, Handoff, UnverifiedClaim, claim_key
+from relay.common.models import (
+    ClaimKind, DeadEnd, Decision, Finding, Handoff, HandoffRecord, UnverifiedClaim, claim_key,
+)
 from relay.local.distill.base import Distiller, Usage
 from relay.local.distill.session import rewrite_claim
 from relay.local.judge import REPLACED_AT, SUPPORT_MIN, Judge
@@ -59,6 +66,40 @@ def verify(handoff: Handoff, kept: list[Event], judge: Judge, distiller: Distill
     )
 
 
+def verify_increment(
+    previous: HandoffRecord, update: Handoff, kept: list[Event], new_kept: list[Event],
+    judge: Judge, distiller: Distiller,
+) -> Verified:
+    """`update` holds the session-wide fields and only the NEW claims; `kept` is every kept
+    event, earlier and new; `new_kept` is the part that arrived since `previous`."""
+    checker = _Checker(kept, judge, distiller)
+    lists: dict[str, list[Claim]] = {}
+    confidence: dict[str, float] = {}
+
+    for kind, list_name in _LISTS:
+        earlier = [
+            (claim, previous.claim_confidence.get(claim_key(kind, i)))
+            for i, claim in enumerate(getattr(previous.handoff, list_name))
+        ]
+        if kind == "decision" and new_kept:
+            earlier = [(claim, support) for claim, support in earlier if checker.still_holds(claim, new_kept)]
+        added = [checker.check_with_retry(kind, claim) for claim in getattr(update, list_name)]
+        added = [a for a in added if a is not None]
+        if kind == "decision":
+            added = [a for a in added if checker.is_current(a[0])]
+        survivors = earlier + added
+        lists[list_name] = [claim for claim, _ in survivors]
+        confidence |= {claim_key(kind, i): support for i, (_, support) in enumerate(survivors) if support is not None}
+
+    return Verified(
+        handoff=update.model_copy(update=lists),
+        unverified=previous.unverified + checker.unverified,
+        claim_confidence=confidence,
+        diagnostics=checker.diagnostics,
+        retry_usage=checker.retry_usage,
+    )
+
+
 class _Checker:
     def __init__(self, kept: list[Event], judge: Judge, distiller: Distiller):
         self.by_id = {e.id: e for e in kept}
@@ -93,7 +134,9 @@ class _Checker:
 
     def is_current(self, decision: Decision) -> bool:
         last = max(self.position[i] for i in decision.evidence)
-        later = self.kept[last + 1:]
+        return self.still_holds(decision, self.kept[last + 1:])
+
+    def still_holds(self, decision: Decision, later: list[Event]) -> bool:
         if self.judge.replaced(decision, later) < REPLACED_AT:
             return True
         self.diagnostics.append(f"removed a decision a later event replaced: {decision.what}")

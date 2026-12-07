@@ -39,8 +39,9 @@ from relay.local.sessions import Capture, NoSessionFound, Session, SessionStore
 CAPTURE_DESCRIPTION = (
     "Turn this coding session into a handoff your teammates' agents can find. Call it when the "
     "user asks to hand off, share or save this session's context. Runs in the background and "
-    "returns a capture ID at once. Set local=true to keep the result on this machine until "
-    "relay_publish is called."
+    "returns a capture ID at once. A later capture of the same session adds only what is new "
+    "to the earlier handoff. Set local=true to keep the result on this machine until "
+    "relay_publish is called. Set full=true to rebuild the handoff from the whole session."
 )
 STATUS_DESCRIPTION = (
     "Show this session's capture mode and whether its last capture is running, done or failed "
@@ -73,12 +74,13 @@ def build_server(tool: Tool, store: SessionStore, client: ServiceClient, cwd: Pa
 
     @server.tool(description=CAPTURE_DESCRIPTION)
     @_readable
-    def relay_capture(session_id: str | None = None, local: bool = False) -> str:
+    def relay_capture(session_id: str | None = None, local: bool = False, full: bool = False) -> str:
         session = resolve(session_id)
-        capture_id = start_capture(store, session, local=local)
+        capture_id = start_capture(store, session, local=local, full=full)
         where = "kept on this machine until relay_publish" if local else "published when it finishes"
+        scope = " It is being rebuilt from the whole session." if full else ""
         return (f"Capture {capture_id} started for {tool} session {session.session_id}; the handoff will be "
-                f"{where}. Call relay_status to check on it.")
+                f"{where}.{scope} Call relay_status to check on it.")
 
     @server.tool(description=STATUS_DESCRIPTION)
     @_readable

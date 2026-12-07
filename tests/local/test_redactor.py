@@ -279,3 +279,43 @@ def test_final_scan_blocks_home_paths_and_emails(home_is_ana):
 def test_container_paths_in_code_are_not_rewritten(home_is_ana):
     edit = ev(1, 'Write {"content": "FROM node\\nWORKDIR /home/app\\nCOPY . /home/node/app"}', kind="file_edit", path="Dockerfile")
     assert redact([edit], judge()).events[0].text == edit.text
+
+
+# --- reusing earlier verdicts (plan D18, D19) --------------------------------------
+
+OTHER_RANDOM = "Zk3w" + "Hq8Ty5Vb" * 4
+
+
+def test_verdicts_come_back_keyed_by_hash_never_by_token():
+    result = redact([ev(1, f"id {RANDOM} and {OTHER_RANDOM}")],
+                    Judge(FakeJev(lambda state, qid, q: 0.05 if qid == "c0" else 0.9)))
+    assert sorted(result.verdicts.values()) == [False, True]
+    assert all(len(key) == 64 and key not in (RANDOM, OTHER_RANDOM) for key in result.verdicts)
+    assert RANDOM not in str(result.verdicts) and OTHER_RANDOM not in str(result.verdicts)
+
+
+def test_known_verdicts_are_not_asked_again():
+    events = [ev(1, f"id {RANDOM} and {OTHER_RANDOM}")]
+    first = redact(events, Judge(FakeJev(lambda state, qid, q: 0.05 if qid == "c0" else 0.9)))
+    again = FakeJev(0.9)
+    second = redact(events, Judge(again), known=first.verdicts)
+    assert again.requests == []
+    assert (second.events, second.clearance, second.verdicts) == (first.events, first.clearance, first.verdicts)
+
+
+def test_only_tokens_without_a_verdict_are_asked():
+    first = redact([ev(1, f"id {RANDOM}")], judge(0.05))
+    fake = FakeJev(0.9)
+    second = redact([ev(1, f"id {RANDOM}"), ev(2, f"key {OTHER_RANDOM}")], Judge(fake), known=first.verdicts)
+    [(_, questions)] = fake.requests
+    assert len(questions) == 1
+    assert [e.text for e in second.events] == [f"id {RANDOM}", "key [REDACTED:high_entropy]"]
+    assert second.clearance == frozenset({RANDOM}) and len(second.verdicts) == 2
+
+
+def test_jev_failure_records_no_verdicts():
+    def fail(state, qid, q):
+        raise JevError("down")
+
+    result = redact([ev(1, f"id {RANDOM}")], Judge(FakeJev(fail)))
+    assert result.verdicts == {} and RANDOM not in result.events[0].text

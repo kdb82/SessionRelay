@@ -189,3 +189,49 @@ def test_local_handoff_without_evidence(store: SessionStore):
     capture = store.begin_capture("s1", local=True)
     store.finish_capture(capture.id, "done", record=make_record())
     assert store.local_handoff("s1") == (make_record(), [])
+
+
+# --- checkpoints for incremental capture (plan D18) -----------------------------------
+
+def test_checkpoint_is_the_newest_capture_that_has_a_record_and_a_state(store: SessionStore):
+    store.register("claude_code", "abc", Path("/t/abc.jsonl"), CWD)
+    assert store.checkpoint("abc") is None
+    first = store.begin_capture("abc", local=True)
+    store.finish_capture(first.id, "done", record=make_record(), evidence=[], state='{"n": 1}')
+    second = store.begin_capture("abc", local=True)
+    store.finish_capture(second.id, "failed", reason="jev failed: timeout")
+    record, evidence, state = store.checkpoint("abc")
+    assert (record, evidence, state) == (make_record(), [], '{"n": 1}')
+    third = store.begin_capture("abc", local=True)
+    store.finish_capture(third.id, "failed", reason="publish failed: down", record=make_record(), evidence=[], state='{"n": 3}')
+    assert store.checkpoint("abc")[2] == '{"n": 3}'
+
+
+def test_capture_without_a_state_is_not_a_checkpoint(store: SessionStore):
+    store.register("claude_code", "abc", Path("/t/abc.jsonl"), CWD)
+    capture = store.begin_capture("abc", local=True)
+    store.finish_capture(capture.id, "done", record=make_record(), evidence=[])
+    assert store.checkpoint("abc") is None and store.local_handoff("abc") is not None
+
+
+def test_store_made_before_checkpoints_is_upgraded(tmp_path: Path):
+    import sqlite3
+
+    home = tmp_path / "old-home"
+    home.mkdir()
+    with sqlite3.connect(home / "state.sqlite") as db:
+        db.executescript("""
+            CREATE TABLE sessions (session_id TEXT PRIMARY KEY, tool TEXT NOT NULL, transcript_path TEXT NOT NULL,
+                                   cwd TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'manual');
+            CREATE TABLE captures (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, version INTEGER NOT NULL,
+                                   local INTEGER NOT NULL, status TEXT NOT NULL, reason TEXT, handoff_id TEXT,
+                                   record_json TEXT, evidence_json TEXT, UNIQUE (session_id, version));
+            INSERT INTO captures VALUES ('old', 'abc', 1, 1, 'done', NULL, NULL, NULL, NULL);
+        """)
+    upgraded = SessionStore(home)
+    SessionStore(home)  # opening it again is safe
+    assert upgraded.get_capture("old").status == "done" and upgraded.checkpoint("abc") is None
+    upgraded.register("claude_code", "abc", Path("/t/abc.jsonl"), CWD)
+    capture = upgraded.begin_capture("abc", local=True)
+    upgraded.finish_capture(capture.id, "done", record=make_record(), evidence=[], state="{}")
+    assert (capture.version, upgraded.checkpoint("abc")[2]) == (2, "{}")

@@ -129,3 +129,79 @@ def test_support_is_asked_about_the_claim_with_cited_events_in_session_order():
     state = [state for qid, state in calls if qid == "supported"][0]
     assert "Fixed delay" in state["claim"] and "Too slow" in state["claim"]
     assert [e["id"] for e in state["cited_events"]] == ["e9999", "e10000"]
+
+
+# --- incremental verification (plan D20) ----------------------------------------------
+
+from relay.common.models import HandoffRecord, RepoInfo, SourceInfo, UnverifiedClaim  # noqa: E402
+from relay.local.verify import verify_increment  # noqa: E402
+
+OLD_DECISION = Decision(what="Use backoff", why="Load", evidence=["e0002"])
+OLD_DEAD_END = DeadEnd(approach="Cron retry", why_dropped="Too slow", evidence=["e0003"])
+OLD_FINDING = Finding(fact="503 under load", evidence=["e0001"])
+OLD_UNVERIFIED = UnverifiedClaim(kind="finding", claim=Finding(fact="Maybe DNS", evidence=["e0004"]), reason="support", support=0.2)
+NEW_KEPT = KEPT[5:]  # e0006..e0008 arrived after the previous capture
+
+
+def previous_record(**handoff) -> HandoffRecord:
+    fields = dict(decisions=[OLD_DECISION], dead_ends=[OLD_DEAD_END], findings=[OLD_FINDING]) | handoff
+    return HandoffRecord(
+        schema_version=1, handoff=make_handoff(**fields), unverified=[OLD_UNVERIFIED],
+        claim_confidence={"decision:0": 0.95, "dead_end:0": 0.85, "finding:0": 0.75},
+        repo=RepoInfo(remote=None, branch=None, commit=None, captured_at=NOW),
+        source=SourceInfo(tool="codex", session_id="s1", models=[], author=None, started_at=NOW, ended_at=NOW),
+        distiller="fake:model", capture_version=1, usage={}, owner_relay_id="r", diagnostics=[],
+    )
+
+
+def test_earlier_claims_pass_through_untouched_without_a_support_call():
+    calls: list = []
+    update = make_handoff(title="Now", summary="More happened.")
+    result = verify_increment(previous_record(), update, KEPT, NEW_KEPT, jev(calls=calls), FakeDistiller([]))
+    assert (result.handoff.decisions, result.handoff.dead_ends, result.handoff.findings) == (
+        [OLD_DECISION], [OLD_DEAD_END], [OLD_FINDING])
+    assert (result.handoff.title, result.handoff.summary) == ("Now", "More happened.")
+    assert result.claim_confidence == {"decision:0": 0.95, "dead_end:0": 0.85, "finding:0": 0.75}
+    assert [qid for qid, _ in calls] == ["replaced"]  # only: did a new event replace the earlier decision?
+    assert [e["id"] for e in calls[0][1]["later_events"]] == ["e0006", "e0007", "e0008"]
+
+
+def test_earlier_decision_replaced_by_a_new_event_is_removed():
+    result = verify_increment(previous_record(), make_handoff(), KEPT, NEW_KEPT, jev(replaced=REPLACED_AT), FakeDistiller([]))
+    assert result.handoff.decisions == []
+    assert result.diagnostics == ["removed a decision a later event replaced: Use backoff"]
+    assert result.claim_confidence == {"dead_end:0": 0.85, "finding:0": 0.75}
+    assert result.handoff.dead_ends == [OLD_DEAD_END]  # dead ends and findings are never "replaced"
+
+
+def test_new_claims_are_verified_and_added_after_the_earlier_ones():
+    new_decision = Decision(what="Add jitter", why="Herding", evidence=["e0007"])
+    new_finding = Finding(fact="Jitter spreads retries", evidence=["e0008"])
+    update = make_handoff(decisions=[new_decision], findings=[new_finding])
+    result = verify_increment(previous_record(), update, KEPT, NEW_KEPT, jev(support=0.8), FakeDistiller([]))
+    assert result.handoff.decisions == [OLD_DECISION, new_decision]
+    assert result.handoff.findings == [OLD_FINDING, new_finding]
+    assert result.claim_confidence == {"decision:0": 0.95, "decision:1": 0.8, "dead_end:0": 0.85,
+                                       "finding:0": 0.75, "finding:1": 0.8}
+
+
+def test_unsupported_new_claim_joins_the_earlier_unverified_ones():
+    weak = Finding(fact="Probably fine", evidence=["e0007"])
+    result = verify_increment(previous_record(), make_handoff(findings=[weak]), KEPT, NEW_KEPT,
+                              jev(support=0.1), FakeDistiller([make_handoff()]))
+    assert result.handoff.findings == [OLD_FINDING]
+    assert [u.claim for u in result.unverified] == [OLD_UNVERIFIED.claim, weak]
+
+
+def test_new_claim_may_cite_an_earlier_event_but_not_an_unknown_one():
+    ok = Finding(fact="Ties back", evidence=["e0002", "e0007"])
+    bad = Finding(fact="Invented", evidence=["e9999"])
+    result = verify_increment(previous_record(), make_handoff(findings=[ok, bad]), KEPT, NEW_KEPT, jev(), FakeDistiller([]))
+    assert result.handoff.findings == [OLD_FINDING, ok]
+    assert result.unverified[-1].reason == "citation"
+
+
+def test_no_new_kept_events_asks_jev_nothing():
+    calls: list = []
+    result = verify_increment(previous_record(), make_handoff(), KEPT[:5], [], jev(calls=calls), FakeDistiller([]))
+    assert calls == [] and result.handoff.decisions == [OLD_DECISION]

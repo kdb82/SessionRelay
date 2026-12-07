@@ -53,7 +53,7 @@ def distiller() -> FakeDistiller:
 def run(store: SessionStore, session: Session, *, local: bool = False, client=None, **deps) -> str:
     capture_id = store.begin_capture(session.session_id, local).id
     run_capture(capture_id, store, judge=deps.get("judge", judge()), distiller=deps.get("distiller", distiller()),
-                client=client or StubClient())
+                client=client or StubClient(), full=deps.get("full", False))
     return capture_id
 
 
@@ -176,7 +176,7 @@ def test_background_process_records_its_outcome(store: SessionStore, session: Se
 
 def test_publish_local_refuses_when_a_newer_capture_failed(store: SessionStore, session: Session):
     run(store, session, local=True)                                    # version 1: a record
-    run(store, session, local=True, judge=judge(lambda s, qid, q: 0.0))  # version 2: nothing to hand off
+    run(store, session, local=True, full=True, judge=judge(lambda s, qid, q: 0.0))  # version 2: nothing to hand off
     client = StubClient()
     with pytest.raises(LookupError, match="newest capture of session .* \\(version 2\\) failed: nothing to hand off"):
         publish_local(store, client, SID)
@@ -207,3 +207,61 @@ def test_main_passes_the_member_token_to_the_client(store: SessionStore, session
     monkeypatch.setattr(capture, "run_capture", lambda capture_id, store, **deps: built.update(client=deps["client"]))
     capture.main()
     assert (built["token"], built["client"]) == (token, "client")
+
+
+# --- incremental capture (plan D18 to D22) --------------------------------------------
+
+def test_second_capture_continues_from_the_first(store: SessionStore, session: Session):
+    client, shared = StubClient(), distiller()
+    run(store, session, client=client, distiller=shared)
+    run(store, session, client=client, distiller=shared)   # nothing new in the transcript
+    assert len(shared.requests) == 1                        # the second capture made no distiller call
+    assert [record.capture_version for record, _ in client.published] == [1, 2]
+    assert client.published[0][0].handoff == client.published[1][0].handoff
+    assert store.last_capture(SID).status == "done" and store.checkpoint(SID) is not None
+
+
+def test_full_capture_starts_over(store: SessionStore, session: Session):
+    shared = distiller()
+    run(store, session, distiller=shared)
+    capture_id = store.begin_capture(SID, False).id
+    run_capture(capture_id, store, judge=judge(), distiller=shared, client=StubClient(), full=True)
+    assert len(shared.requests) == 2
+    assert store.get_capture(capture_id).status == "done"
+
+
+def test_checkpoint_is_kept_when_publishing_fails(store: SessionStore, session: Session):
+    run(store, session, client=StubClient(ServiceError("down")))
+    assert store.last_capture(SID).status == "failed" and store.checkpoint(SID) is not None
+
+
+def test_unreadable_checkpoint_falls_back_to_a_full_capture(store: SessionStore, session: Session):
+    shared = distiller()
+    first = store.begin_capture(SID, True)
+    run_capture(first.id, store, judge=judge(), distiller=shared, client=StubClient())
+    record, evidence, _ = store.checkpoint(SID)
+    store.finish_capture(first.id, "done", record=record, evidence=evidence, state="not json")
+    run(store, session, distiller=shared)
+    assert len(shared.requests) == 2 and store.last_capture(SID).status == "done"
+
+
+def test_start_capture_passes_full_to_the_background_process(store: SessionStore, session: Session,
+                                                             monkeypatch: pytest.MonkeyPatch):
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(capture.subprocess, "Popen", lambda args, **kwargs: spawned.append(args))
+    plain = start_capture(store, session, local=False)
+    forced = start_capture(store, session, local=False, full=True)
+    assert spawned == [[sys.executable, "-m", "relay.local.capture", plain],
+                       [sys.executable, "-m", "relay.local.capture", forced, "--full"]]
+
+
+@pytest.mark.parametrize("argv, full", [(["capture", "cap-9"], False), (["capture", "cap-9", "--full"], True)])
+def test_main_passes_full_through(store: SessionStore, monkeypatch: pytest.MonkeyPatch, argv, full):
+    seen: dict = {}
+    monkeypatch.setenv("RELAY_HOME", str(store.home))
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-" + "k" * 8)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-" + "a1B2" * 12)
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(capture, "run_capture", lambda capture_id, store, **deps: seen.update(id=capture_id, full=deps["full"]))
+    capture.main()
+    assert seen == {"id": "cap-9", "full": full}

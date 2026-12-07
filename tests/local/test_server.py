@@ -96,8 +96,8 @@ def store(tmp_path: Path) -> SessionStore:
 def started(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
     calls: list[tuple] = []
 
-    def fake_start(store, session, *, local):
-        calls.append((session.session_id, local))
+    def fake_start(store, session, *, local, full=False):
+        calls.append((session.session_id, local, "full") if full else (session.session_id, local))
         return "cap-1"
 
     monkeypatch.setattr(server_module, "start_capture", fake_start)
@@ -266,3 +266,13 @@ def test_relay_mcp_command_serves_over_stdio(tmp_path: Path):
     assert names == TOOLS
     assert searched.is_error
     assert "can't reach the shared service at http://127.0.0.1:9" in searched.content[0].text
+
+
+def test_capture_full_is_passed_through(store, tmp_path, started):
+    text = call(make(store, tmp_path), "relay_capture", session_id="only", full=True)
+    assert started == [("only", False, "full")]
+    assert "from the whole session" in text
+
+
+def test_capture_description_explains_full(store, tmp_path):
+    assert "full=true" in tools(make(store, tmp_path))["relay_capture"].description

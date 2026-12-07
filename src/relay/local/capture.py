@@ -3,7 +3,8 @@
 start_capture   records a "running" capture and starts `python -m relay.local.capture <id>`
                 as a detached process, so the MCP tool or hook returns at once.
 run_capture     what that process does: read the transcript, run the pipeline, then publish
-                or keep the handoff locally. It writes the outcome to the store and never
+                or keep the handoff locally. It continues from the session's last capture
+                when there is one (only the new events are processed), unless full=True. It writes the outcome to the store and never
                 raises, because nobody is waiting on it to catch an error.
 publish_local   sends a handoff captured with local=True.
 
@@ -27,19 +28,19 @@ from relay.local.distill.base import Distiller
 from relay.local.distill.session import make_distiller
 from relay.local.jev import TypeSafeJev
 from relay.local.judge import Judge
-from relay.local.pipeline import run_pipeline
+from relay.local.pipeline import CaptureState, Previous, run_pipeline
 from relay.local.service_client import ServiceClient, ServiceError
 from relay.local.sessions import Session, SessionStore
 
 
-def start_capture(store: SessionStore, session: Session, *, local: bool) -> str:
+def start_capture(store: SessionStore, session: Session, *, local: bool, full: bool = False) -> str:
     capture = store.begin_capture(session.session_id, local)
     logs = store.home / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     try:
         with open(logs / f"{capture.id}.log", "a") as log:
             subprocess.Popen(
-                [sys.executable, "-m", "relay.local.capture", capture.id],
+                [sys.executable, "-m", "relay.local.capture", capture.id, *(["--full"] if full else [])],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -52,7 +53,7 @@ def start_capture(store: SessionStore, session: Session, *, local: bool) -> str:
 
 
 def run_capture(capture_id: str, store: SessionStore, *, judge: Judge, distiller: Distiller,
-                client: ServiceClient) -> None:
+                client: ServiceClient, full: bool = False) -> None:
     capture = store.get_capture(capture_id)
     if capture is None:
         print(f"no capture {capture_id}", file=sys.stderr)
@@ -62,12 +63,15 @@ def run_capture(capture_id: str, store: SessionStore, *, judge: Judge, distiller
         if session is None:
             raise LookupError(f"session {capture.session_id} is not registered")
         captured = get_adapter(session.tool).read(session.transcript_path)
-        result = run_pipeline(captured, judge, distiller, relay_id=store.relay_id, capture_version=capture.version)
+        result = run_pipeline(captured, judge, distiller, relay_id=store.relay_id, capture_version=capture.version,
+                              previous=None if full else _previous(store, capture.session_id))
         if result.record is None:
             store.finish_capture(capture_id, "failed", reason=result.failure)
             return
+        print(f"{result.mode} capture: {len(captured.events)} events, {result.record.usage}", file=sys.stderr)
+        saved = dict(record=result.record, evidence=result.evidence, state=result.state.model_dump_json())
         if capture.local:
-            store.finish_capture(capture_id, "done", record=result.record, evidence=result.evidence)
+            store.finish_capture(capture_id, "done", **saved)
             return
         try:
             handoff_id = client.publish(result.record, result.evidence)
@@ -75,11 +79,10 @@ def run_capture(capture_id: str, store: SessionStore, *, judge: Judge, distiller
             store.finish_capture(
                 capture_id, "failed",
                 reason=f"publish failed: {error} (handoff kept locally; run relay_publish to retry)",
-                record=result.record, evidence=result.evidence,
+                **saved,
             )
             return
-        store.finish_capture(capture_id, "done", record=result.record, evidence=result.evidence,
-                             handoff_id=handoff_id)
+        store.finish_capture(capture_id, "done", handoff_id=handoff_id, **saved)
     except Exception as error:
         traceback.print_exc()  # goes to <home>/logs/<capture_id>.log
         store.finish_capture(capture_id, "failed", reason=_describe(error))
@@ -108,8 +111,21 @@ def publish_local(store: SessionStore, client: ServiceClient, session_id: str) -
     return handoff_id
 
 
+def _previous(store: SessionStore, session_id: str) -> Previous | None:
+    """The capture to continue from, or None to start over (none yet, or its checkpoint is unreadable)."""
+    saved = store.checkpoint(session_id)
+    if saved is None:
+        return None
+    record, evidence, state = saved
+    try:
+        return Previous(record=record, evidence=evidence, state=CaptureState.model_validate_json(state))
+    except ValueError:
+        return None
+
+
 def main() -> None:
     capture_id = sys.argv[1]
+    full = "--full" in sys.argv[2:]
     config = load_config()
     store = SessionStore(config.home)
     try:
@@ -121,7 +137,8 @@ def main() -> None:
     except Exception as error:
         store.finish_capture(capture_id, "failed", reason=_describe(error))
         return
-    run_capture(capture_id, store, judge=judge, distiller=distiller, client=ServiceClient(config.service_url, token=os.environ.get("RELAY_TOKEN")))
+    client = ServiceClient(config.service_url, token=os.environ.get("RELAY_TOKEN"))
+    run_capture(capture_id, store, judge=judge, distiller=distiller, client=client, full=full)
 
 
 def _describe(error: Exception) -> str:

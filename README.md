@@ -97,6 +97,7 @@ Codex skips hooks until you trust them. In the CLI, run `/hooks` and trust the t
 ### 6. Use it
 
 - **Capture:** ask the agent to hand off or save the session. It calls `relay_capture`, then `relay_status` to see when the capture is done.
+- **Capture again later:** a second capture of the same session only processes what happened since the first, and adds it to the earlier handoff. Ask for a full capture (`full=true`) to rebuild the handoff from the whole session.
 - **Pick up work:** in another session, ask the agent to find earlier work on a topic or file. It calls `search_handoffs` and `get_handoff`.
 - **Automatic captures:** ask the agent to switch to auto mode. It then captures when the session ends or is compacted.
 

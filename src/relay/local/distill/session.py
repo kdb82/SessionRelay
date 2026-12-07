@@ -20,6 +20,8 @@ HEADROOM = 0.8  # use at most 80% of the model's input limit (plan decision D11)
 # runs showed one 200k-token input loses most of its early and middle decisions.
 CHUNK_TOKENS = 60_000
 
+_MIN_INCREMENT_TOKENS = 4_000  # room left for new events even when the handoff so far is large
+
 _LIST_FOR_KIND = {"decision": "decisions", "dead_end": "dead_ends", "finding": "findings"}
 
 
@@ -55,6 +57,37 @@ def distill_session(events: list[Event], distiller: Distiller) -> tuple[Handoff,
         for i, chunk in enumerate(chunks)
     ]
     return _merge(partials, distiller, usages), usages
+
+
+def distill_increment(
+    previous: Handoff, new_events: list[Event], distiller: Distiller
+) -> tuple[Handoff, list[Usage]]:
+    """Continue a handoff with the events that came after it (plan D19, D20).
+
+    Returns a handoff whose decisions, dead ends and findings are only the NEW claims; the
+    caller keeps the earlier, already verified ones. Its other fields describe the whole
+    session: the model updates the summary, status and open items, and code merges the lists
+    that only grow (files, commands, constraints, gotchas, references), so nothing recorded
+    earlier is lost. A large batch of events is taken in pieces, each seeing the claims the
+    earlier pieces added.
+    """
+    if not new_events:
+        raise ValueError("no new events to distill")
+    usages: list[Usage] = []
+    so_far = previous  # what the model is shown: earlier claims plus the ones added so far
+    added: dict[str, list] = {name: [] for name in _LIST_FOR_KIND.values()}
+    session_fields = previous
+
+    rendered = [prompts.render_event(e) for e in new_events]
+    room = min(_budget(distiller, prompts.INCREMENT_SYSTEM), CHUNK_TOKENS)
+    for chunk in _chunks(rendered, max(room - estimate_tokens(_handoff_json(previous)) - 200, _MIN_INCREMENT_TOKENS)):
+        user = f"Handoff so far:\n{_handoff_json(so_far)}\n\nNew events:\n\n" + "\n\n".join(chunk)
+        update = _call(distiller, prompts.INCREMENT_SYSTEM, user, usages)
+        session_fields = _carry_lists(session_fields, update)
+        for name in added:
+            added[name] += getattr(update, name)
+        so_far = session_fields.model_copy(update={name: getattr(previous, name) + added[name] for name in added})
+    return session_fields.model_copy(update=added), usages
 
 
 def rewrite_claim(
@@ -124,6 +157,26 @@ def _merge(partials: list[Handoff], distiller: Distiller, usages: list[Usage]) -
             for g in groups
         ]
     return partials[0]
+
+
+def _handoff_json(handoff: Handoff) -> str:
+    return json.dumps(handoff.model_dump(mode="json"), ensure_ascii=False)
+
+
+def _carry_lists(earlier: Handoff, update: Handoff) -> Handoff:
+    """The update's session-wide fields, with the lists that only grow merged in code: an entry
+    for the same file or command is replaced by the newer one, and nothing else is dropped."""
+    def by_key(old: list, new: list, key) -> list:
+        merged = {key(item): item for item in old} | {key(item): item for item in new}
+        return list(merged.values())
+
+    return update.model_copy(update={
+        "files": by_key(earlier.files, update.files, lambda f: f.path),
+        "commands": by_key(earlier.commands, update.commands, lambda c: c.command),
+        "constraints": by_key(earlier.constraints, update.constraints, lambda x: x),
+        "gotchas": by_key(earlier.gotchas, update.gotchas, lambda x: x),
+        "references": by_key(earlier.references, update.references, lambda x: x),
+    })
 
 
 def _partial_json(index: int, handoff: Handoff) -> str:

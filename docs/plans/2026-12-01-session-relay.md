@@ -1173,3 +1173,64 @@ relay-admin list-members [<team>]
 - **Task 22:** the command's entry point is `relay.service.admin:run`. Database errors print only their type, because the driver's message can quote the connection string.
 - **Task 23:** SSH is open only to the Lightsail console's browser terminal (`lightsail-connect`), so no key pair is needed. The `aws-secrets-manager` skill named in the user's rules is not in the catalog, and a Lightsail instance has no IAM role to read Secrets Manager with; the OpenAI key is typed on the server with `deploy/set-openai-key.sh`. The image puts `.venv/bin` on `PATH` so `relay-admin` runs inside the container. Tested locally with the production Compose file and `localhost` as the domain.
 - **Deployed 2026-12-07** to `https://relay.kdnbradshaw.click` (CloudFormation stack `session-relay`, us-east-1). The first attempt never started: Lightsail runs a launch script with `/bin/sh` after its own setup lines, so the shebang was ignored and `set -o pipefail` stopped it. The launch script now writes a bash file and runs it. First boot took about 15 minutes. Checked live: a Let's Encrypt certificate, HTTP redirecting to HTTPS, 401 without a valid token on `/v1` and `/mcp`, and ports 22, 5432 and 8787 closed to the internet.
+
+---
+
+## Phase 8: Incremental capture (added 2026-12-07)
+
+A capture used to reprocess the whole session every time. This phase makes a later capture of the same session continue from the previous one, so its cost follows what is new, not the session's length.
+
+### Decisions this phase adds
+
+- **D18. A capture continues from the last one that produced a record.** That capture's record, redacted evidence and a small checkpoint are the starting point. The checkpoint holds the number of events seen, a hash of them, the pipeline version, and Jev's earlier secret verdicts keyed by SHA-256 of the token, never the token itself.
+- **D19. Only new events are judged and distilled.** Redaction rules still run over the whole transcript, which costs nothing and keeps a tool result paired with a call from before the checkpoint; Jev is asked only about tokens it has not judged. Trim runs on the new events only. The distiller gets the handoff so far and the new kept events.
+- **D20. Earlier verified claims are kept by code, not rewritten by the model.** The distiller returns only the claims the new events add, plus the session-wide fields (title, status, summary, next step, open tasks and questions). Earlier decisions, dead ends and findings stay exactly as verified. An earlier decision is removed only when Jev judges that a new event replaced it. Files, commands, constraints, gotchas and references are merged in code, so nothing recorded earlier is dropped.
+- **D21. Fall back to a full capture** when there is no checkpoint, the pipeline version changed, or the transcript's earlier events no longer match the hash. `relay_capture(full=true)` forces one.
+- **D22. Nothing new means nothing spent.** With no new kept events, the previous handoff is published again under the new version, with no distiller call.
+
+### Task 24: Incremental capture
+
+**Files:** modify `redaction/redactor.py`, `distill/prompts.py`, `distill/session.py`, `verify.py`, `pipeline.py`, `sessions.py`, `capture.py`, `server.py` and their tests.
+
+**Produces:**
+
+```python
+# redactor.py
+class RedactionResult: events, clearance, verdicts: dict[str, bool]   # sha256(token) -> cleared
+def redact(events, judge, known: dict[str, bool] | None = None) -> RedactionResult
+
+# distill/session.py
+def distill_increment(previous: Handoff, new_events: list[Event], distiller) -> tuple[Handoff, list[Usage]]
+
+# verify.py
+def verify_increment(previous: HandoffRecord, update: Handoff, kept: list[Event], new_kept: list[Event],
+                     judge, distiller) -> Verified
+
+# pipeline.py
+PIPELINE_VERSION = 1
+class CaptureState(BaseModel): pipeline_version, events_seen, events_hash, verdicts
+class Previous(BaseModel): record, evidence, state
+class PipelineResult: record, evidence, failure, state: CaptureState | None, mode: "full" | "incremental"
+def run_pipeline(session, judge, distiller, *, relay_id, capture_version, previous: Previous | None = None)
+
+# sessions.py
+def finish_capture(..., state: str | None = None)
+def checkpoint(session_id) -> tuple[HandoffRecord, list[Event], str] | None
+
+# capture.py
+def start_capture(store, session, *, local, full=False) -> str
+def run_capture(capture_id, store, *, judge, distiller, client, full=False) -> None
+```
+
+- [ ] **Step 1:** Failing tests, per module: earlier verdicts are not asked again; the increment request carries the handoff so far and only the new events; earlier claims pass through untouched with no support call; an earlier decision a new event replaced is removed; only new events reach trim and the distiller; each fallback in D21 runs a full capture; D22 makes no distiller call; a planted secret in old or new events never reaches Jev, the distiller or the record.
+- [ ] **Step 2:** Run. Expected: FAIL. **Step 3:** Implement. **Step 4:** Run all suites. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: incremental capture`.
+
+### Notes from building Phase 8 (2026-12-07)
+
+- The checkpoint is stored as an opaque `state_json` column on the capture row; `SessionStore` does not read it. An unreadable checkpoint means a full capture.
+- A large batch of new events is distilled in pieces; each piece is shown the claims the earlier pieces added.
+- Earlier dead ends and findings are never re-judged. Only earlier decisions get a currency check, and only against the new kept events.
+- `test_publish_local_refuses_when_a_newer_capture_failed` now forces a full capture for its failing second capture: a second capture with nothing new no longer fails, it keeps the earlier handoff.
+- Measured offline on this project's own 1,365-event session, with a counting stand-in for Jev that keeps every event: a full capture would send about 6.8M tokens to Jev and 381k to the distiller; continuing with the last 50 events new sends about 186k and 10k (2.7%), and with the last 200 new, about 971k and 50k (14%).
+- Not done: one Jev request per earlier decision is still made for the currency check; batching all earlier decisions into one request per window would cut that further.

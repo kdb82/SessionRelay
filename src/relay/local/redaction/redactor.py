@@ -1,13 +1,15 @@
 """Removing secrets before anything leaves the machine (spec §5.2) and the last
 check before publishing (spec §5.6).
 
-redact(events, judge)
+redact(events, judge, known)
   0. The user's home folder in any path becomes "~", so no username is shared.
   1. A tool result that read a sensitive file (.env, keys, credential files) is dropped whole.
   2. Known secret formats are replaced with [REDACTED:<kind>].
   3. Unclear tokens are sent to Jev as masked descriptions. Tokens Jev clears stay and
      go on the clearance list; everything else is redacted. If Jev fails, all of them
      are redacted: when unsure, redact.
+  Jev's verdicts come back keyed by the token's SHA-256, never the token. A later capture
+  of the same session passes them in as `known`, and those tokens are not asked about again.
 
 final_scan(record, evidence, clearance)
   Reruns the rules over everything about to be published, with no Jev call. A hit
@@ -16,6 +18,7 @@ final_scan(record, evidence, clearance)
   the publish.
 """
 
+import hashlib
 import re
 from typing import Any
 
@@ -35,9 +38,10 @@ _LINE_PATH = re.compile(r"^([^\s:]+):")
 class RedactionResult(BaseModel):
     events: list[Event]
     clearance: frozenset[str]  # exact tokens Jev cleared; kept in memory, never sent anywhere
+    verdicts: dict[str, bool] = {}  # sha256(token) -> cleared, for every token Jev has judged
 
 
-def redact(events: list[Event], judge: Judge) -> RedactionResult:
+def redact(events: list[Event], judge: Judge, known: dict[str, bool] | None = None) -> RedactionResult:
     events = [_hide_home(e) for e in events]
     events = _drop_sensitive_file_contents(events)
     # Both an event's text and its file path are checked: either can end up published.
@@ -52,13 +56,15 @@ def redact(events: list[Event], judge: Judge) -> RedactionResult:
                 if not hit.certain and token not in unclear:
                     unclear[token] = MaskedCandidate(description=mask(token), context=_masked_context(value, hits, hit))
 
-    cleared: set[str] = set()
-    if unclear:
+    verdicts = dict(known or {})
+    to_ask = {token: candidate for token, candidate in unclear.items() if _digest(token) not in verdicts}
+    if to_ask:
         try:
-            probabilities = judge.secret_probabilities(list(unclear.values()))
-            cleared = {token for token, p in zip(unclear, probabilities) if p < SECRET_CLEAR_BELOW}
+            probabilities = judge.secret_probabilities(list(to_ask.values()))
+            verdicts |= {_digest(token): p < SECRET_CLEAR_BELOW for token, p in zip(to_ask, probabilities)}
         except JevError:
-            cleared = set()  # when unsure, redact
+            pass  # no verdict: when unsure, redact (and ask again next time)
+    cleared = {token for token in unclear if verdicts.get(_digest(token))}
 
     redacted = [
         event.model_copy(update={
@@ -66,7 +72,7 @@ def redact(events: list[Event], judge: Judge) -> RedactionResult:
         })
         for event, hits_by_field in found
     ]
-    return RedactionResult(events=redacted, clearance=frozenset(cleared))
+    return RedactionResult(events=redacted, clearance=frozenset(cleared), verdicts=verdicts)
 
 
 def final_scan(record: HandoffRecord, evidence: list[Event], clearance: frozenset[str]) -> list[str]:
@@ -84,6 +90,10 @@ def final_scan(record: HandoffRecord, evidence: list[Event], clearance: frozense
 
 
 # --- private -------------------------------------------------------------------
+
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
 
 def _hide_home(event: Event) -> Event:
     return event.model_copy(update={"text": hide_home(event.text), "path": hide_home(event.path) if event.path else None})

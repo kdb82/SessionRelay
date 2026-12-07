@@ -304,3 +304,78 @@ def test_session_within_chunk_tokens_takes_one_pass():
     fake = FakeDistiller([make_handoff()], max_input_tokens=10 * CHUNK_TOKENS)
     distill_session([sized(n, 1_900) for n in range(1, 21)], fake)  # 38,000 tokens
     assert len(fake.requests) == 1
+
+
+# --- incremental distilling (plan D19, D20) ------------------------------------------
+
+from relay.common.models import CommandRun, DeadEnd, FileTouched, OpenTask  # noqa: E402
+from relay.local.distill.session import distill_increment  # noqa: E402
+
+SO_FAR = make_handoff(
+    title="Add retry", summary="Added retry.", status="in_progress",
+    decisions=[Decision(what="Use backoff", why="Load", evidence=["e0002"])],
+    findings=[Finding(fact="503 under load", evidence=["e0001"])],
+    files=[FileTouched(path="src/a.py", change="edited", role="uploader"),
+           FileTouched(path="src/b.py", change="read", role="config")],
+    commands=[CommandRun(command="pytest", purpose="check", outcome="2 failed")],
+    constraints=["Keep the public API"], gotchas=["CI is slow"], references=["RFC 1"],
+    open_tasks=[OpenTask(task="Add tests", blocked_by=None)], open_questions=["Which timeout?"],
+)
+
+
+def test_increment_request_carries_the_handoff_so_far_and_only_new_events():
+    fake = FakeDistiller([make_handoff()])
+    distill_increment(SO_FAR, [ev(9, "switched to jitter"), ev(10)], fake)
+    [request] = fake.requests
+    assert request.system == prompts.INCREMENT_SYSTEM
+    assert request.user == (
+        "Handoff so far:\n" + json.dumps(SO_FAR.model_dump(mode="json"), ensure_ascii=False)
+        + "\n\nNew events:\n\n" + prompts.render_events([ev(9, "switched to jitter"), ev(10)])
+    )
+
+
+def test_increment_takes_session_fields_from_the_update_and_only_new_claims():
+    update = make_handoff(
+        title="Add retry with jitter", summary="Added retry, then jitter.", status="done", next_step="Ship it",
+        decisions=[Decision(what="Add jitter", why="Thundering herd", evidence=["e0009"])],
+        dead_ends=[DeadEnd(approach="Fixed backoff", why_dropped="Herding", evidence=["e0009"])],
+        open_tasks=[], open_questions=[],
+    )
+    result, usages = distill_increment(SO_FAR, [ev(9)], FakeDistiller([update]))
+    assert (result.title, result.summary, result.status, result.next_step) == (
+        "Add retry with jitter", "Added retry, then jitter.", "done", "Ship it")
+    assert (result.open_tasks, result.open_questions) == ([], [])  # the update decides what is still open
+    assert result.decisions == update.decisions and result.dead_ends == update.dead_ends and result.findings == []
+    assert len(usages) == 1
+
+
+def test_increment_never_drops_recorded_files_commands_or_notes():
+    update = make_handoff(
+        files=[FileTouched(path="src/b.py", change="edited", role="config"),
+               FileTouched(path="src/c.py", change="created", role="jitter")],
+        commands=[CommandRun(command="pytest", purpose="check", outcome="passed"),
+                  CommandRun(command="ruff check", purpose="lint", outcome="clean")],
+        constraints=["No new dependencies"], gotchas=["CI is slow"], references=[],
+    )
+    result, _ = distill_increment(SO_FAR, [ev(9)], FakeDistiller([update]))
+    assert [(f.path, f.change) for f in result.files] == [("src/a.py", "edited"), ("src/b.py", "edited"), ("src/c.py", "created")]
+    assert [(c.command, c.outcome) for c in result.commands] == [("pytest", "passed"), ("ruff check", "clean")]
+    assert result.constraints == ["Keep the public API", "No new dependencies"]
+    assert (result.gotchas, result.references) == (["CI is slow"], ["RFC 1"])
+
+
+def test_large_increment_is_taken_in_pieces_and_later_pieces_see_earlier_claims():
+    first = make_handoff(title="Piece 1", decisions=[Decision(what="Add jitter", why="w", evidence=["e0001"])])
+    second = make_handoff(title="Piece 2", findings=[Finding(fact="Jitter helps", evidence=["e0040"])])
+    fake = FakeDistiller([first, second], max_input_tokens=200_000)
+    result, usages = distill_increment(SO_FAR, [sized(n, 1_900) for n in range(1, 41)], fake)  # 76,000 tokens
+    assert len(fake.requests) == 2 and len(usages) == 2
+    assert '"what": "Add jitter"' in fake.requests[1].user.split("New events:")[0]
+    assert set(ids_in(fake.requests[0].user)).isdisjoint(ids_in(fake.requests[1].user))
+    assert result.title == "Piece 2"
+    assert (result.decisions, result.findings) == (first.decisions, second.findings)
+
+
+def test_increment_with_no_events_is_an_error():
+    with pytest.raises(ValueError, match="no new events"):
+        distill_increment(SO_FAR, [], FakeDistiller([make_handoff()]))

@@ -4,43 +4,91 @@
 
 Returns either a record ready to publish (with its redacted evidence) or a reason
 it failed. Nothing is published here; capture.py decides where the result goes.
+
+A later capture of the same session continues from the earlier one (plan D18 to D22):
+given that capture as `previous`, only the events after it are judged by Jev and sent to
+the distiller, and its verified claims are kept as they are. The pipeline starts over from
+the whole transcript when it cannot continue safely: the pipeline version changed, or the
+events the earlier capture saw are no longer the same.
 """
+
+import hashlib
+from typing import Literal
 
 from pydantic import BaseModel
 
 from relay.common.events import CapturedSession, Event
 from relay.common.models import SCHEMA_VERSION, HandoffRecord
 from relay.local.distill.base import Distiller, DistillError, Usage
-from relay.local.distill.session import distill_session
+from relay.local.distill.session import distill_increment, distill_session
 from relay.local.jev import JevError
 from relay.local.judge import Judge
 from relay.local.redaction import final_scan, redact
 from relay.local.redaction.rules import find_hits, hide_home, redaction_marker
+from relay.local.verify import Verified, verify_increment
 from relay.local.verify import verify as verify_claims
 
 NOTHING_TO_HAND_OFF = "nothing to hand off"
+
+
+PIPELINE_VERSION = 1  # raise when redaction rules, trimming or event IDs change, so old checkpoints are not reused
+
+
+class CaptureState(BaseModel):
+    """What a later capture needs, besides the record and evidence, to continue from this one."""
+
+    pipeline_version: int
+    events_seen: int          # how many of the transcript's events this capture covered
+    events_hash: str          # of those events, to notice a transcript that changed underneath
+    verdicts: dict[str, bool]  # sha256(token) -> cleared by Jev; never the token itself
+
+
+class Previous(BaseModel):
+    record: HandoffRecord
+    evidence: list[Event]
+    state: CaptureState
 
 
 class PipelineResult(BaseModel):
     record: HandoffRecord | None  # None when the capture failed
     evidence: list[Event]          # the redacted kept events; empty on failure
     failure: str | None            # why it failed; never contains a secret
+    state: CaptureState | None = None
+    mode: Literal["full", "incremental"] = "full"
 
 
 def run_pipeline(
-    session: CapturedSession, judge: Judge, distiller: Distiller, *, relay_id: str, capture_version: int
+    session: CapturedSession, judge: Judge, distiller: Distiller, *, relay_id: str, capture_version: int,
+    previous: Previous | None = None,
 ) -> PipelineResult:
     if not session.events:
         return _failed(NOTHING_TO_HAND_OFF)
     jev_requests, jev_tokens = judge.jev.requests_made, judge.jev.tokens_used
+    base = previous if previous is not None and _continues(previous.state, session.events) else None
 
     try:
-        redaction = redact(session.events, judge)
-        kept = judge.trim(redaction.events)
-        if not kept:
-            return _failed(NOTHING_TO_HAND_OFF)
-        handoff, distill_usage = distill_session(kept, distiller)
-        verified = verify_claims(handoff, kept, judge, distiller)
+        redaction = redact(session.events, judge, known=base.state.verdicts if base else None)
+        if base is None:
+            kept = judge.trim(redaction.events)
+            if not kept:
+                return _failed(NOTHING_TO_HAND_OFF)
+            handoff, distill_usage = distill_session(kept, distiller)
+            verified = verify_claims(handoff, kept, judge, distiller)
+            diagnostics = verified.diagnostics
+        else:
+            new_events = redaction.events[base.state.events_seen:]
+            new_kept = judge.trim(new_events) if new_events else []
+            kept = base.evidence + new_kept
+            if new_kept:
+                update, distill_usage = distill_increment(base.record.handoff, new_kept, distiller)
+                verified = verify_increment(base.record, update, kept, new_kept, judge, distiller)
+            else:  # nothing new worth handing off: the earlier handoff stands (plan D22)
+                distill_usage = []
+                verified = Verified(
+                    handoff=base.record.handoff, unverified=base.record.unverified,
+                    claim_confidence=base.record.claim_confidence, diagnostics=[], retry_usage=[],
+                )
+            diagnostics = base.record.diagnostics + verified.diagnostics
     except JevError as error:
         return _failed(f"jev failed: {error}")
     except DistillError as error:
@@ -65,13 +113,34 @@ def run_pipeline(
             "retries": _totals(verified.retry_usage),
         },
         owner_relay_id=relay_id,
-        diagnostics=verified.diagnostics,
+        diagnostics=diagnostics,
     )
 
     problems = final_scan(record, kept, redaction.clearance)
     if problems:
         return _failed("final scan blocked publish: " + "; ".join(problems))
-    return PipelineResult(record=record, evidence=kept, failure=None)
+    state = CaptureState(
+        pipeline_version=PIPELINE_VERSION, events_seen=len(session.events),
+        events_hash=_events_hash(session.events), verdicts=redaction.verdicts,
+    )
+    return PipelineResult(record=record, evidence=kept, failure=None, state=state,
+                          mode="full" if base is None else "incremental")
+
+
+def _continues(state: CaptureState, events: list[Event]) -> bool:
+    """Whether `events` still begins with exactly the events the earlier capture covered."""
+    return (
+        state.pipeline_version == PIPELINE_VERSION
+        and state.events_seen <= len(events)
+        and _events_hash(events[:state.events_seen]) == state.events_hash
+    )
+
+
+def _events_hash(events: list[Event]) -> str:
+    digest = hashlib.sha256()
+    for event in events:
+        digest.update(f"{event.id}\x1f{event.kind}\x1f{event.path or ''}\x1f{event.text}\x1e".encode())
+    return digest.hexdigest()
 
 
 def _failed(reason: str) -> PipelineResult:

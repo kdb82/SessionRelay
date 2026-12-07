@@ -4,7 +4,8 @@ All SQLite access in the local relay goes through SessionStore. It keeps:
   - sessions: tool, transcript path, cwd and capture mode, keyed by session ID
   - captures: one row per capture attempt, with its status, failure reason,
     published handoff ID, and (when there is one) the verified record and its
-    redacted evidence, so a local-only handoff can be published later
+    redacted evidence, so a local-only handoff can be published later, plus the
+    pipeline's checkpoint, so the next capture can continue from this one
   - the relay ID: random, made once, marking which published handoffs this relay owns
 
 Several processes use the store at once (the MCP server, hooks, background
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS captures (
     handoff_id    TEXT,
     record_json   TEXT,
     evidence_json TEXT,
+    state_json    TEXT,
     UNIQUE (session_id, version)
 );
 """
@@ -86,6 +88,8 @@ class SessionStore:
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+            if "state_json" not in {row["name"] for row in db.execute("PRAGMA table_info(captures)")}:
+                db.execute("ALTER TABLE captures ADD COLUMN state_json TEXT")  # a store from before checkpoints
 
     @property
     def relay_id(self) -> str:
@@ -172,17 +176,20 @@ class SessionStore:
         record: HandoffRecord | None = None,
         evidence: list[Event] | None = None,
         handoff_id: str | None = None,
+        state: str | None = None,
     ) -> None:
+        """`state` is the pipeline's checkpoint, kept as given: this store does not read it."""
         with self._connect() as db:
             db.execute(
                 """UPDATE captures SET status = ?, reason = ?, handoff_id = ?,
-                       record_json = ?, evidence_json = ? WHERE id = ?""",
+                       record_json = ?, evidence_json = ?, state_json = ? WHERE id = ?""",
                 (
                     status,
                     reason,
                     handoff_id,
                     record.model_dump_json() if record else None,
                     _EVENTS.dump_json(evidence).decode() if evidence is not None else None,
+                    state,
                     capture_id,
                 ),
             )
@@ -211,6 +218,21 @@ class SessionStore:
         if row is None:
             return None
         return HandoffRecord.model_validate_json(row["record_json"]), _EVENTS.validate_json(row["evidence_json"] or "[]")
+
+    def checkpoint(self, session_id: str) -> tuple[HandoffRecord, list[Event], str] | None:
+        """The newest capture of this session a later capture can continue from: its record,
+        its evidence and the pipeline's checkpoint. None when no capture has all three."""
+        with self._connect() as db:
+            row = db.execute(
+                """SELECT record_json, evidence_json, state_json FROM captures
+                   WHERE session_id = ? AND record_json IS NOT NULL AND state_json IS NOT NULL
+                   ORDER BY version DESC LIMIT 1""",
+                (session_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return (HandoffRecord.model_validate_json(row["record_json"]),
+                _EVENTS.validate_json(row["evidence_json"] or "[]"), row["state_json"])
 
     def mark_published(self, session_id: str, handoff_id: str) -> None:
         with self._connect() as db:

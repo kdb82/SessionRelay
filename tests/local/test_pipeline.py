@@ -1,5 +1,7 @@
 from datetime import UTC, datetime
 
+import pytest
+
 from relay.common.events import CapturedSession, Event, estimate_tokens
 from relay.common.models import Decision, Finding, RepoInfo, SourceInfo
 from relay.local.distill.base import DistillError
@@ -153,3 +155,123 @@ def test_author_that_trips_the_rules_is_redacted_not_a_blocked_publish():
     result = run_pipeline(captured, judge(), FakeDistiller([GOOD]), relay_id="r", capture_version=1)
     assert result.failure is None
     assert result.record.source.author == "[REDACTED:email]"
+
+
+# --- continuing from an earlier capture (plan D18 to D22) ----------------------------
+
+from relay.common.models import DeadEnd  # noqa: E402
+from relay.local.distill import prompts  # noqa: E402
+from relay.local.pipeline import PIPELINE_VERSION, Previous  # noqa: E402
+
+FIRST_TEXTS = ("saw 503s", "chose backoff")
+MORE_TEXTS = ("herding seen", "added jitter")
+ADDED = make_handoff(
+    title="Retry with jitter", summary="Added retry, then jitter.",
+    decisions=[Decision(what="Add jitter", why="Herding", evidence=["e0004"])],
+)
+
+
+def first_capture(*texts: str) -> Previous:
+    result = run_pipeline(session(*(texts or FIRST_TEXTS)), judge(), FakeDistiller([GOOD]), relay_id="r", capture_version=1)
+    assert result.failure is None and result.mode == "full"
+    return Previous(record=result.record, evidence=result.evidence, state=result.state)
+
+
+def continue_capture(previous: Previous, texts=FIRST_TEXTS + MORE_TEXTS, answer=None, handoffs=(ADDED,)):
+    fake_jev = FakeJev(answer or (lambda state, qid, q: 0.1 if qid == "replaced" else 0.9))
+    distiller = FakeDistiller(list(handoffs))
+    result = run_pipeline(session(*texts), Judge(fake_jev), distiller, relay_id="r", capture_version=2, previous=previous)
+    return result, fake_jev, distiller
+
+
+def trimmed_ids(fake_jev: FakeJev) -> list[str]:
+    return sorted({qid.split(":")[0] for _, questions in fake_jev.requests for qid in questions if ":" in qid})
+
+
+def test_first_capture_returns_a_checkpoint():
+    state = first_capture().state
+    assert (state.pipeline_version, state.events_seen) == (PIPELINE_VERSION, 2)
+    assert len(state.events_hash) == 64
+
+
+def test_later_capture_judges_and_distills_only_the_new_events():
+    result, fake_jev, distiller = continue_capture(first_capture())
+    assert (result.failure, result.mode) == (None, "incremental")
+    assert trimmed_ids(fake_jev) == ["e0003", "e0004"]
+    [request] = distiller.requests
+    assert request.system == prompts.INCREMENT_SYSTEM
+    new_part = request.user.split("New events:")[1]
+    assert "[e0003 " in new_part and "[e0004 " in new_part and "[e0001 " not in new_part
+
+
+def test_later_capture_keeps_earlier_claims_and_adds_new_ones():
+    result, _, _ = continue_capture(first_capture())
+    handoff = result.record.handoff
+    assert [d.what for d in handoff.decisions] == ["Use backoff", "Add jitter"]
+    assert [f.fact for f in handoff.findings] == ["503 under load"]
+    assert (handoff.title, handoff.summary) == ("Retry with jitter", "Added retry, then jitter.")
+    assert [e.id for e in result.evidence] == ["e0001", "e0002", "e0003", "e0004"]
+    assert result.record.capture_version == 2
+    assert (result.state.events_seen, result.state.pipeline_version) == (4, PIPELINE_VERSION)
+    assert result.record.usage["distiller"]["calls"] == 1
+
+
+def test_earlier_decision_replaced_by_new_events_is_dropped_and_noted():
+    dead_end = DeadEnd(approach="Fixed backoff", why_dropped="Herding", evidence=["e0003"])
+    update = ADDED.model_copy(update={"dead_ends": [dead_end]})
+
+    def answer(state, qid, q):
+        if qid == "replaced":
+            return 0.9 if state["decision"]["what"] == "Use backoff" else 0.1
+        return 0.9
+
+    result, _, _ = continue_capture(first_capture(), answer=answer, handoffs=(update,))
+    assert [d.what for d in result.record.handoff.decisions] == ["Add jitter"]
+    assert result.record.handoff.dead_ends == [dead_end]
+    assert result.record.diagnostics == ["removed a decision a later event replaced: Use backoff"]
+
+
+def test_no_new_events_spends_nothing_and_republishes_the_same_handoff():
+    previous = first_capture()
+    result, fake_jev, distiller = continue_capture(previous, texts=FIRST_TEXTS)
+    assert (fake_jev.requests, distiller.requests) == ([], [])
+    assert result.record.handoff == previous.record.handoff
+    assert (result.record.capture_version, result.mode) == (2, "incremental")
+    assert result.evidence == previous.evidence and result.state.events_seen == 2
+    assert result.record.usage["distiller"]["calls"] == 0
+
+
+def test_new_events_that_trim_drops_do_not_reach_the_distiller():
+    previous = first_capture()
+    result, fake_jev, distiller = continue_capture(
+        previous, answer=lambda state, qid, q: 0.0 if ":" in qid else 0.1)
+    assert distiller.requests == [] and trimmed_ids(fake_jev) == ["e0003", "e0004"]
+    assert result.record.handoff == previous.record.handoff
+    assert result.state.events_seen == 4  # the dropped events are not looked at again next time
+
+
+@pytest.mark.parametrize("change", ["earlier event rewritten", "pipeline version", "transcript got shorter"])
+def test_falls_back_to_a_full_capture_when_it_cannot_continue(change: str):
+    previous = first_capture()
+    texts = FIRST_TEXTS + MORE_TEXTS
+    if change == "earlier event rewritten":
+        texts = ("saw 504s",) + texts[1:]
+    elif change == "pipeline version":
+        previous = previous.model_copy(update={"state": previous.state.model_copy(update={"pipeline_version": 0})})
+    else:
+        texts = FIRST_TEXTS[:1]
+    whole = make_handoff(decisions=[Decision(what="Whole session", why="w", evidence=["e0001"])])
+    result, fake_jev, distiller = continue_capture(previous, texts=texts, handoffs=(whole,))
+    assert (result.failure, result.mode) == (None, "full")
+    assert distiller.requests[0].system == prompts.SESSION_SYSTEM
+    assert "e0001" in trimmed_ids(fake_jev)
+    assert [d.what for d in result.record.handoff.decisions] == ["Whole session"]
+
+
+def test_secret_verdicts_carry_over_so_jev_is_not_asked_twice():
+    token = "qX7v" + "Lp2Nw9Rt" * 4
+    previous = first_capture(f"request id {token}", "chose backoff")
+    result, fake_jev, _ = continue_capture(previous, texts=(f"request id {token}", "chose backoff") + MORE_TEXTS)
+    secret_questions = [qid for _, questions in fake_jev.requests for qid in questions if qid.startswith("c")]
+    assert secret_questions == [] and result.failure is None
+    assert result.state.verdicts == previous.state.verdicts != {}
