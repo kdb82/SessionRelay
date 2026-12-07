@@ -54,15 +54,28 @@ def get_adapter(tool: Tool) -> Adapter:
 
 def read_jsonl(path: Path) -> Iterator[dict]:
     """Yield each JSON object line. Lines that don't parse are skipped, which
-    covers a transcript still being written (its last line cut off)."""
+    covers a transcript still being written (its last line cut off). A ".zst"
+    file is decompressed first (Codex compresses rollouts older than about a week)."""
+    if path.suffix == ".zst":
+        import io
+
+        import zstandard
+
+        with path.open("rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as reader:
+            yield from _json_objects(io.TextIOWrapper(reader, encoding="utf-8", errors="replace"))
+        return
     with path.open(encoding="utf-8", errors="replace") as f:
-        for line in f:
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(value, dict):
-                yield value
+        yield from _json_objects(f)
+
+
+def _json_objects(lines) -> Iterator[dict]:
+    for line in lines:
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            yield value
 
 
 def parse_time(value: object) -> datetime | None:

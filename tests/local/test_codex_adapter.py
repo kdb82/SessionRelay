@@ -285,3 +285,48 @@ def test_two_file_patch_is_split_too(tmp_path: Path, repo: Path):
         meta(repo), item({"type": "custom_tool_call", "name": "exec", "call_id": "c1", "input": patch}),
     ])
     assert [e.path for e in CodexAdapter(tmp_path).read(path).events] == ["a.py", ".env"]
+
+
+AGENTS_BLOCK = "# AGENTS.md instructions for /proj\n\n<INSTRUCTIONS>\nUse uv.\n</INSTRUCTIONS>"
+IDE_BLOCK = "# Context from my IDE setup:\n\n## Active file: a.py\n\n## Open tabs:\n- a.py\n\n## My request for Codex:\nfix the bug in a.py\n"
+FILES_BLOCK = "# Files mentioned by the user:\n\n## shot.png: /tmp/shot.png\n\n## My request:\nwhat is this error?"
+
+
+def test_injected_blocks_without_labels_keep_only_the_request(tmp_path: Path, repo: Path):
+    path = write_rollout(tmp_path / "rollout-x.jsonl", [
+        meta(repo), user(AGENTS_BLOCK), user(IDE_BLOCK), user(FILES_BLOCK, labels=["user.text"]),
+        user("# Notes\nplain markdown I typed"),
+    ])
+    texts = [e.text for e in CodexAdapter(tmp_path).read(path).events if e.kind == "user_message"]
+    assert texts == ["fix the bug in a.py", "what is this error?", "# Notes\nplain markdown I typed"]
+
+
+def test_ide_block_without_a_request_is_skipped(tmp_path: Path, repo: Path):
+    path = write_rollout(tmp_path / "rollout-x.jsonl", [meta(repo), user("# Context from my IDE setup:\n\n## Open tabs:\n- a.py")])
+    assert CodexAdapter(tmp_path).read(path).events == []
+
+
+def test_find_skips_subagent_sessions(tmp_path: Path, repo: Path):
+    write_rollout(tmp_path / "rollout-a.jsonl", [meta(repo, id="main"), user("build it")])
+    write_rollout(tmp_path / "rollout-b.jsonl", [meta(repo, id="guard", source={"subagent": {"other": "guardian"}}),
+                                                 user("The following is the Codex agent history")])
+    assert [c.session_id for c in CodexAdapter(tmp_path).find(repo)] == ["main"]
+
+
+def test_find_first_message_skips_injected_blocks(tmp_path: Path, repo: Path):
+    write_rollout(tmp_path / "rollout-a.jsonl", [meta(repo, id="main"), user(AGENTS_BLOCK), user(IDE_BLOCK)])
+    [candidate] = CodexAdapter(tmp_path).find(repo)
+    assert candidate.first_user_message == "fix the bug in a.py"
+
+
+def test_compressed_rollouts_are_found_and_read(tmp_path: Path, repo: Path):
+    import zstandard
+
+    plain = write_rollout(tmp_path / "plain" / "rollout-z.jsonl", [meta(repo, id="zipped"), user("old session")])
+    packed = tmp_path / "sessions" / "rollout-z.jsonl.zst"
+    packed.parent.mkdir()
+    packed.write_bytes(zstandard.ZstdCompressor().compress(plain.read_bytes()))
+    adapter = CodexAdapter(tmp_path / "sessions")
+    [candidate] = adapter.find(repo)
+    assert (candidate.session_id, candidate.transcript_path) == ("zipped", packed)
+    assert [e.text for e in adapter.read(packed).events] == ["old session"]

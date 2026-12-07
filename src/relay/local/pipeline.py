@@ -15,7 +15,7 @@ from relay.local.distill.session import distill_session
 from relay.local.jev import JevError
 from relay.local.judge import Judge
 from relay.local.redaction import final_scan, redact
-from relay.local.redaction.rules import find_hits, redaction_marker
+from relay.local.redaction.rules import find_hits, hide_home, redaction_marker
 from relay.local.verify import verify as verify_claims
 
 NOTHING_TO_HAND_OFF = "nothing to hand off"
@@ -51,7 +51,7 @@ def run_pipeline(
         handoff=verified.handoff,
         unverified=verified.unverified,
         claim_confidence=verified.claim_confidence,
-        repo=session.repo,
+        repo=session.repo.model_copy(update={"remote": hide_home(session.repo.remote) if session.repo.remote else None}),
         source=session.source,
         distiller=distiller.name,
         capture_version=capture_version,

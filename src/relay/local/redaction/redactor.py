@@ -2,6 +2,7 @@
 check before publishing (spec §5.6).
 
 redact(events, judge)
+  0. The user's home folder in any path becomes "~", so no username is shared.
   1. A tool result that read a sensitive file (.env, keys, credential files) is dropped whole.
   2. Known secret formats are replaced with [REDACTED:<kind>].
   3. Unclear tokens are sent to Jev as masked descriptions. Tokens Jev clears stay and
@@ -11,7 +12,8 @@ redact(events, judge)
 final_scan(record, evidence, clearance)
   Reruns the rules over everything about to be published, with no Jev call. A hit
   passes only if Jev cleared that exact token, or it is a value code wrote (commit
-  hash, session ID, relay ID). Any other hit blocks the publish.
+  hash, session ID, relay ID). Any other hit, or a home folder left in a path, blocks
+  the publish.
 """
 
 import re
@@ -23,7 +25,7 @@ from relay.common.events import Event
 from relay.common.models import HandoffRecord
 from relay.local.jev import JevError
 from relay.local.judge import SECRET_CLEAR_BELOW, Judge, MaskedCandidate
-from relay.local.redaction.rules import Hit, find_hits, is_sensitive_path, mask, redaction_marker
+from relay.local.redaction.rules import Hit, find_hits, has_home, hide_home, is_sensitive_path, mask, redaction_marker
 
 _CONTEXT_CHARS = 200
 _WORD = re.compile(r"[^\s\"'`<>|;&()]+")
@@ -36,6 +38,7 @@ class RedactionResult(BaseModel):
 
 
 def redact(events: list[Event], judge: Judge) -> RedactionResult:
+    events = [_hide_home(e) for e in events]
     events = _drop_sensitive_file_contents(events)
     # Both an event's text and its file path are checked: either can end up published.
     found = [(event, {field: find_hits(value) for field, value in _fields(event).items()}) for event in events]
@@ -81,6 +84,10 @@ def final_scan(record: HandoffRecord, evidence: list[Event], clearance: frozense
 
 
 # --- private -------------------------------------------------------------------
+
+def _hide_home(event: Event) -> Event:
+    return event.model_copy(update={"text": hide_home(event.text), "path": hide_home(event.path) if event.path else None})
+
 
 def _fields(event: Event) -> dict[str, str]:
     return {"text": event.text, "path": event.path} if event.path else {"text": event.text}
@@ -167,8 +174,11 @@ def _strings(value: Any, path: str):
 
 
 def _problems(field: str, text: str, allowed: set[str]) -> list[str]:
-    return [
+    reasons = [
         f"{field}: {hit.kind}"  # names the field and the kind, never the value
         for hit in find_hits(text)
         if text[hit.start:hit.end] not in allowed
     ]
+    if has_home(text):
+        reasons.append(f"{field}: home_path")
+    return reasons

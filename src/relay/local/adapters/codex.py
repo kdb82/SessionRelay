@@ -24,6 +24,12 @@ Shapes checked against real rollouts on 2026-12-01 (more than the spec lists):
       custom_tool_call_output   output is a string or a list of {type, text} items.
       function_call / function_call_output   name + JSON arguments, string output.
   - event_msg, compacted, token_usage_record and the rest are bookkeeping and are skipped.
+  - Older rollouts send injected context as unlabeled user text (checked 2026-12-06):
+    "# AGENTS.md instructions ..." is skipped, and from "# Context from my IDE setup:" or
+    "# Files mentioned by the user:" only the part under "## My request...:" is kept.
+  - Sessions whose session_meta.source names a subagent (the approval reviewer, "guardian")
+    are Codex's own, so find() leaves them out.
+  - Rollouts older than about a week are compressed to .jsonl.zst; both forms are read.
 """
 
 import re
@@ -41,6 +47,9 @@ from relay.local.adapters.base import (
 
 _PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULTILINE)
 _PATCH_END = re.compile(r"^\*\*\* End Patch", re.MULTILINE)
+_REQUEST_HEADING = re.compile(r"^## My request[^\n]*:[ \t]*\n", re.MULTILINE)
+_CONTEXT_WRAPPERS = ("# Context from my IDE setup:", "# Files mentioned by the user:")
+_ROLLOUT_GLOBS = ("rollout-*.jsonl", "rollout-*.jsonl.zst")
 _INJECTED_TAGS = re.compile(
     r"^\s*<(environment_context|user_instructions|turn_aborted|external_browser_tabs|"
     r"ide_opened_file|ide_selection|artifact-view-context|system-reminder)\b"
@@ -56,7 +65,7 @@ class CodexAdapter:
     def find(self, cwd: Path) -> list[SessionCandidate]:
         wanted = cwd.resolve()
         found = []
-        for transcript in self.root.rglob("rollout-*.jsonl"):
+        for transcript in (t for pattern in _ROLLOUT_GLOBS for t in self.root.rglob(pattern)):
             candidate = _candidate(transcript, wanted)
             if candidate is not None:
                 found.append(candidate)
@@ -143,8 +152,22 @@ def _user_texts(item: dict) -> list[str]:
             continue
         if label is None and _INJECTED_TAGS.match(part["text"]):
             continue
-        texts.append(part["text"])
+        words = _users_words(part["text"])
+        if words:
+            texts.append(words)
     return texts
+
+
+def _users_words(text: str) -> str | None:
+    """The part of a user item the person typed: None for injected instructions, and only the
+    request under "## My request...:" when the item wraps it in IDE or file context."""
+    stripped = text.lstrip()
+    if stripped.startswith("# AGENTS.md instructions"):
+        return None
+    if stripped.startswith(_CONTEXT_WRAPPERS):
+        headings = list(_REQUEST_HEADING.finditer(text))
+        return text[headings[-1].end():].strip() or None if headings else None
+    return text
 
 
 def _output_text(output: object) -> str:
@@ -170,6 +193,8 @@ def _candidate(transcript: Path, wanted_cwd: Path) -> SessionCandidate | None:
             cwd = meta.get("cwd")
             if not isinstance(cwd, str) or Path(cwd).resolve() != wanted_cwd:
                 return None
+            if isinstance(meta.get("source"), dict) and "subagent" in meta["source"]:
+                return None  # Codex's own reviewer or helper session, not the user's
             continue
         payload = line.get("payload") or {}
         if line.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":

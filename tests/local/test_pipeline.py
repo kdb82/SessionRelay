@@ -135,3 +135,11 @@ def test_final_scan_failure_lists_every_problem():
     assert result.failure == (
         "final scan blocked publish: record.handoff.title: openai_key; record.handoff.summary: openai_key"
     )
+
+
+def test_local_path_remote_has_its_home_folder_hidden():
+    captured = session("saw 503s", "chose backoff")
+    captured = captured.model_copy(update={"repo": captured.repo.model_copy(update={"remote": "/Users/ana/repos/app"})})
+    result = run_pipeline(captured, judge(), FakeDistiller([GOOD]), relay_id="r", capture_version=1)
+    assert result.failure is None
+    assert result.record.repo.remote == "~/repos/app"

@@ -244,3 +244,26 @@ def test_search_result_lines_from_sensitive_files_are_dropped():
     assert out[0].text == call.text
     assert out[1].text == ("src/db.py:12:password = os.environ['DB_PASSWORD']\n"
                            "[REDACTED:sensitive_file]\n[REDACTED:sensitive_file]")
+
+
+ADDRESS = "jane.doe" + "@" + "mail.example.org"
+
+
+def test_home_folders_are_hidden_in_text_and_paths():
+    event = ev(1, "Edit /Users/ana/proj/src/a.py done", kind="file_edit", path="/Users/ana/proj/src/a.py")
+    out = redact([event], judge()).events[0]
+    assert (out.text, out.path) == ("Edit ~/proj/src/a.py done", "~/proj/src/a.py")
+
+
+def test_email_addresses_are_redacted_without_jev():
+    fake = FakeJev(0.0)
+    out = redact([ev(1, f"git config user.email {ADDRESS}")], Judge(fake)).events[0]
+    assert out.text == "git config user.email [REDACTED:email]"
+    assert fake.requests == []
+
+
+def test_final_scan_blocks_home_paths_and_emails():
+    assert final_scan(record("Edited /Users/ana/proj/a.py."), [], frozenset()) == ["record.handoff.summary: home_path"]
+    assert final_scan(record(f"Ask {ADDRESS}."), [], frozenset()) == ["record.handoff.summary: email"]
+    evidence = [ev(1, "ok", kind="tool_result", path="/home/ana/a.py")]
+    assert final_scan(record(), evidence, frozenset()) == [f"evidence.e0001.path: home_path"]

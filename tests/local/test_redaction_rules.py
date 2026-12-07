@@ -175,3 +175,61 @@ def test_each_random_piece_joins_the_key_it_touches():
     prefix = "Zq9xW8vU7tS6rR5qP4oN3mL2+"
     text = f"x {prefix}{FAKE['openai_key']}+{FAKE['github_token']}{TAIL} y"
     assert tokens(text) == [("openai_key", prefix + FAKE["openai_key"]), ("github_token", FAKE["github_token"] + TAIL)]
+
+
+# --- emails and home folders ---------------------------------------------------
+
+from relay.local.redaction.rules import has_home, hide_home  # noqa: E402
+
+ADDRESS = "jane.doe+work" + "@" + "mail.example.org"
+
+
+@pytest.mark.parametrize("text", [
+    f"contact {ADDRESS} about it",
+    f"Author: Jane <{ADDRESS}>",
+    f'{{"content": "line one\\n{ADDRESS}"}}',  # after an escaped newline inside JSON
+    f"ssh {ADDRESS}:/srv/app",
+])
+def test_email_addresses_are_certain_hits(text: str):
+    assert tokens(text) == [("email", ADDRESS)]
+    assert find_hits(text)[0].certain
+
+
+@pytest.mark.parametrize("text", [
+    "git clone git@github.com:owner/name.git",
+    "Co-Authored-By: Bot <noreply@anthropic.com>",
+    'import pytest\\n\\n@pytest.fixture\\ndef store():',  # an escaped newline before a decorator
+    "import pytest\n\n@pytest.mark.parametrize('x', [1])",
+    "npm install react@18.3.1 codex@0.130.0 pkg@latest",
+    "result = a@b.T",
+])
+def test_things_that_only_look_like_emails_are_not_hits(text: str):
+    assert [kind for kind, _ in tokens(text)] == []
+
+
+@pytest.mark.parametrize("text, hidden", [
+    ("/Users/ana/Documents/proj/src/a.py", "~/Documents/proj/src/a.py"),
+    ("cd /home/ana/proj && ls", "cd ~/proj && ls"),
+    ('{"file_path": "/Users/ana/proj/a.py"}', '{"file_path": "~/proj/a.py"}'),
+    ("file:///Users/ana/x.md and /Users/ana", "file://~/x.md and ~"),
+    ("C:\\Users\\ana\\proj\\a.py", "~\\proj\\a.py"),
+    ("C:\\\\Users\\\\ana\\\\proj", "~\\\\proj"),
+    ("~/.claude/projects/-Users-ana-Documents-proj/s.jsonl", "~/.claude/projects/-~-Documents-proj/s.jsonl"),
+    ("/private/tmp/claude-501/-Users-ana-Documents-proj/x", "/private/tmp/claude-501/-~-Documents-proj/x"),
+    ("Roles: 4\\n/Users/ana/.vscode/ext", "Roles: 4\\n~/.vscode/ext"),  # after an escaped newline
+    ("-Users-ana\n-Users-ana-Documents-proj", "-~\n-~-Documents-proj"),  # a folder listing
+])
+def test_hide_home_replaces_the_home_folder_with_a_tilde(text: str, hidden: str):
+    assert hide_home(text) == hidden
+    assert has_home(text) and not has_home(hidden)
+
+
+@pytest.mark.parametrize("text", [
+    "https://example.com/home/dashboard",
+    "GET /api/Users/42 returned 200",
+    "see docs/home/index.md",
+    "the Users table",
+])
+def test_hide_home_leaves_other_text_alone(text: str):
+    assert hide_home(text) == text
+    assert not has_home(text)

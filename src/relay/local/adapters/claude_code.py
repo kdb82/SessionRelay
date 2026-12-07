@@ -12,6 +12,12 @@ Shapes checked against real transcripts on 2026-12-01:
   - thinking text is often empty (the model's reasoning is hidden by default); empty blocks are skipped.
   - Lines with isSidechain (subagents, plan decision D5) or isMeta (injected
     context such as skill text, not something the user typed) are skipped.
+  - Other user lines the person didn't type are not user messages either (checked 2026-12-06):
+    compaction summaries (isCompactSummary), task notifications (origin.kind other than
+    "human"), slash commands, their output and interruptions (rowSource "local", "harness" or
+    "recorded"). Older transcripts lack those fields, so text that starts with one of the
+    tool's own tags (<task-notification>, <command-name>, <system-reminder>, ...) is skipped
+    too. Tool results on such a line are still read.
 """
 
 import json
@@ -30,6 +36,11 @@ from relay.local.adapters.base import (
 
 FILE_EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
 _PATH_KEYS = ("file_path", "notebook_path", "path")
+_INJECTED_ROWS = {"local", "harness", "recorded"}
+_INJECTED_TEXT = re.compile(
+    r"^\s*(?:<(?:task-notification|command-name|command-message|command-args|local-command-stdout|"
+    r"local-command-stderr|local-command-caveat|system-reminder)\b|\[Request interrupted)"
+)
 
 
 class ClaudeCodeAdapter:
@@ -61,10 +72,14 @@ class ClaudeCodeAdapter:
             if role == "assistant":
                 log.saw_model(message.get("model"))
             content = message.get("content")
+            injected = role == "user" and _injected(line)
             if isinstance(content, str):
-                log.add("user_message" if role == "user" else "assistant_message", when, content)
+                if not (injected or _typed_by_tool(role, content)):
+                    log.add("user_message" if role == "user" else "assistant_message", when, content)
                 continue
             for block in content if isinstance(content, list) else []:
+                if injected and block.get("type") != "tool_result":
+                    continue
                 _add_block(log, calls, role, block, when)
 
         return log.finish("claude_code", transcript.stem, transcript)
@@ -73,7 +88,9 @@ class ClaudeCodeAdapter:
 def _add_block(log: EventLog, calls: dict, role: str, block: dict, when) -> None:
     kind = block.get("type")
     if kind == "text":
-        log.add("user_message" if role == "user" else "assistant_message", when, block.get("text") or "")
+        text = block.get("text") or ""
+        if not _typed_by_tool(role, text):
+            log.add("user_message" if role == "user" else "assistant_message", when, text)
     elif kind == "thinking":
         log.add("reasoning", when, block.get("thinking") or "")
     elif kind == "tool_use":
@@ -114,6 +131,19 @@ def _is_conversation(line: dict) -> bool:
     )
 
 
+def _injected(line: dict) -> bool:
+    """A user line the person didn't type, going by the line's own metadata."""
+    origin = line.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+        return True
+    return line.get("rowSource") in _INJECTED_ROWS or bool(line.get("isCompactSummary"))
+
+
+def _typed_by_tool(role: str, text: str) -> bool:
+    """User text that is the tool's own markup (for transcripts too old to carry metadata)."""
+    return role == "user" and bool(_INJECTED_TEXT.match(text))
+
+
 def _project_folders(root: Path, cwd: Path) -> list[Path]:
     """Folder names for cwd. Claude Code replaces "/" (and other non-alphanumerics) with "-"."""
     names = {re.sub(r"[^a-zA-Z0-9]", "-", str(cwd)), str(cwd).replace("/", "-")}
@@ -132,11 +162,14 @@ def _candidate(transcript: Path, wanted_cwd: Path) -> SessionCandidate | None:
                 return None
             started = parse_time(line.get("timestamp"))
         content = (line.get("message") or {}).get("content")
-        if line["type"] == "user" and isinstance(content, str) and content.strip():
+        if line["type"] != "user" or _injected(line):
+            continue
+        if isinstance(content, str) and content.strip() and not _typed_by_tool("user", content):
             first_message = content
             break
-        if line["type"] == "user" and isinstance(content, list):
-            text = next((b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"), None)
+        if isinstance(content, list):
+            text = next((b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"
+                         and not _typed_by_tool("user", b.get("text") or "")), None)
             if text:
                 first_message = text
                 break

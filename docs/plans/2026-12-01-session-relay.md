@@ -1036,3 +1036,10 @@ Changes from the tasks above, made while building:
 - Distiller changes from the run: the prompt always records a replaced approach as a dead end, asks for complete coverage of the whole input, and the session is distilled in pieces of at most `CHUNK_TOKENS = 60_000` before merging. This session's coverage went from 27% to 80% at the final bars.
 - Cost of one full golden run: about 5.6M Jev tokens and 340k OpenAI input tokens, mostly from the 1,085-event Claude Code fixture.
 - Follow-ups seen while choosing fixtures: email addresses aren't redacted; older Codex rollouts count injected `# AGENTS.md instructions` and `# Context from my IDE setup` blocks as user messages; Codex approval-reviewer sessions look like normal sessions; Claude Code `<task-notification>` and slash-command lines count as user messages.
+
+## Follow-ups fixed (2026-12-06)
+
+- Redaction: email addresses are a certain hit (`email`), except `git@`, `noreply@` and look-alikes such as `\n@pytest.fixture` or `pkg@1.2.3`. The user's home folder in any path (`/Users/<name>`, `/home/<name>`, `C:\Users\<name>`, and Claude Code's `-Users-<name>-` folder names) becomes `~` in event text, paths and a local-path remote. The final scan blocks a publish if an email or home path is left.
+- Claude Code adapter: compaction summaries, task notifications, slash commands and their output, and interruptions are no longer user messages. It goes by line metadata (`isCompactSummary`, `origin.kind`, `rowSource`), and by the tool's own tags for older transcripts.
+- Codex adapter: unlabeled `# AGENTS.md instructions` items are skipped; IDE and file context blocks keep only the text under `## My request...:`. Subagent sessions (`session_meta.source.subagent`, the approval reviewer) are left out of `find`. Compressed `.jsonl.zst` rollouts are read, through the `zstandard` package.
+- The golden fixtures were regenerated with these rules and their `expected.json` event IDs re-mapped.

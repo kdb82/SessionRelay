@@ -325,3 +325,42 @@ def test_default_root_is_claude_projects_under_home(tmp_path: Path, repo: Path, 
 def test_get_adapter_rejects_an_unknown_tool():
     with pytest.raises(ValueError, match="gemini"):
         get_adapter("gemini")
+
+
+def test_injected_user_lines_are_not_user_messages(tmp_path: Path, repo: Path):
+    path = write_transcript(tmp_path / "s.jsonl", [
+        line("user", "fix the uploader", cwd=repo, origin={"kind": "human"}),
+        line("user", "<task-notification> <task-id>b1</task-id> done </task-notification>", cwd=repo,
+             origin={"kind": "task-notification"}, rowSource="recorded"),
+        line("user", "<command-name>/model</command-name>", cwd=repo, rowSource="local"),
+        line("user", "<local-command-stdout>Set model</local-command-stdout>", cwd=repo, rowSource="local"),
+        line("user", [{"type": "text", "text": "[Request interrupted by user]"}], cwd=repo, rowSource="harness"),
+        line("user", "This session is being continued from a previous conversation.", cwd=repo,
+             isCompactSummary=True),
+        line("user", "<system-reminder>older format, no metadata</system-reminder>", cwd=repo),
+        line("user", "<task-notification>older format</task-notification>", cwd=repo),
+        line("user", "then add tests", cwd=repo),
+    ])
+    events = ClaudeCodeAdapter(tmp_path).read(path).events
+    assert [(e.kind, e.text) for e in events] == [("user_message", "fix the uploader"), ("user_message", "then add tests")]
+
+
+def test_tool_results_on_an_injected_line_are_kept(tmp_path: Path, repo: Path):
+    path = write_transcript(tmp_path / "s.jsonl", [
+        line("assistant", [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}], cwd=repo),
+        line("user", [{"type": "tool_result", "tool_use_id": "t1", "content": "a.py"},
+                      {"type": "text", "text": "<system-reminder>x</system-reminder>"}], cwd=repo),
+    ])
+    events = ClaudeCodeAdapter(tmp_path).read(path).events
+    assert [(e.kind, e.text) for e in events] == [("tool_call", 'Bash {"command": "ls"}'), ("tool_result", "a.py")]
+
+
+def test_find_first_message_skips_injected_lines(root: Path, repo: Path):
+    folder = root / folder_name(repo)
+    write_transcript(folder / "abc.jsonl", [
+        line("user", "<command-name>/model</command-name>", cwd=repo, rowSource="local"),
+        line("user", "<task-notification>older</task-notification>", cwd=repo),
+        line("user", "build the parser", cwd=repo, origin={"kind": "human"}),
+    ])
+    [candidate] = ClaudeCodeAdapter(root).find(repo)
+    assert candidate.first_user_message == "build the parser"

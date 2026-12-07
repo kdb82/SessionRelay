@@ -1,8 +1,10 @@
 """How secrets are spotted (spec §5.2, steps 1 to 3). Pure functions, no model calls.
 
   is_sensitive_path  files whose contents are never shared (.env, keys, credential files)
-  find_hits          known secret formats (certain) and unknown random-looking tokens (uncertain)
+  find_hits          known secret formats and email addresses (certain), and unknown
+                     random-looking tokens (uncertain)
   mask               a description of a token that reveals almost nothing of it
+  hide_home          replaces the user's home folder in a path with "~", so no username is shared
 
 Certain hits are always redacted. Uncertain hits go to Jev, which sees only the mask.
 """
@@ -38,6 +40,21 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     ("bearer_token", re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{20,})")),
     ("connection_string", re.compile(r"\b[a-z][a-z0-9+.\-]*://[^\s:/@]+:([^\s@/]+)@")),
+    # A personal detail, not a secret, but never shared either. The local part may not start
+    # right after a backslash, except a JSON escape like "\n" before it ("\n@pytest.fixture" is
+    # code, not an address); the top-level domain is letters only ("pkg@1.2.3" is a version).
+    ("email", re.compile(
+        r"(?:(?<![\w.%+\-\\])|(?<=\\[nrt]))"
+        r"(?!(?:git|noreply|no-reply)@)[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}\b"
+    )),
+]
+
+# The home folder in a path names the user. Each pattern's match is replaced by "~" (or "-~"
+# in Claude Code's folder names, which spell a path with "-" for "/").
+_HOME_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"(?:(?<![\w.\-])|(?<=\\[nrt]))/(?:Users|home)/[A-Za-z0-9._\-]+(?=[/\\\"'`\s,;:)\]}>]|$)"), "~"),
+    (re.compile(r"\b[A-Za-z]:(\\{1,2})Users\1[A-Za-z0-9._\-]+(?=\1|[\"'`\s,;:)\]}>]|$)"), "~"),
+    (re.compile(r"(?<![^/\\\s\"'`])-(?:Users|home)-[A-Za-z0-9._]+(?=[-/\\\s\"'`]|$)"), "-~"),
 ]
 
 # "password = ..." style assignments. Uncertain: often code, not a value, so Jev decides.
@@ -77,12 +94,25 @@ def find_hits(text: str) -> list[Hit]:
         for match in pattern.finditer(text):
             start, end = match.span(1) if pattern.groups else match.span()
             hits.append(Hit(start=start, end=end, kind=kind, certain=True))
+    # "user:password@host" in a URL looks like an email; the connection string is the real match.
+    urls = [h for h in hits if h.kind == "connection_string"]
+    hits = [h for h in hits if h.kind != "email" or not any(h.start < u.end and u.start < h.end for u in urls)]
     for match in _ASSIGNMENT.finditer(text):
         hits.append(Hit(start=match.start(1), end=match.end(1), kind="assigned_secret", certain=False))
     for match in _TOKEN.finditer(text):
         if _looks_random(match.group()):
             hits.append(Hit(start=match.start(), end=match.end(), kind="high_entropy", certain=False))
     return _without_overlaps([h for h in hits if REDACTED_PREFIX not in text[h.start:h.end]], text)
+
+
+def hide_home(text: str) -> str:
+    for pattern, replacement in _HOME_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def has_home(text: str) -> bool:
+    return hide_home(text) != text
 
 
 def mask(token: str) -> str:

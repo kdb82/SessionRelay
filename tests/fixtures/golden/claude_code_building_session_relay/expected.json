@@ -4,82 +4,131 @@
   "decisions": [
     {
       "text": "Claude writes the code, and stops after any substantial code to explain what it does before continuing.",
-      "where": ["e0111"]
+      "where": [
+        "e0107"
+      ]
     },
     {
       "text": "Python dependencies are managed with uv.",
-      "where": ["e0116", "e0154"]
+      "where": [
+        "e0112",
+        "e0150"
+      ]
     },
     {
       "text": "The code lives in a public GitHub repository named SessionRelay on the user's personal account.",
-      "where": ["e0079", "e0080"]
+      "where": [
+        "e0077",
+        "e0078"
+      ]
     },
     {
       "text": "Jev is called through its HTTP endpoint directly instead of through the TypeSafe SDK.",
-      "where": ["e0395", "e0580", "e0582"]
+      "where": [
+        "e0391",
+        "e0576"
+      ]
     },
     {
       "text": "Database tests use a separate relay_test database so they never touch the shared service's data.",
-      "where": ["e0563", "e0582"]
+      "where": [
+        "e0559"
+      ]
     },
     {
       "text": "Mutation testing uses mutmut, run once over the current code instead of commit by commit.",
-      "where": ["e0601", "e0602", "e0604"]
+      "where": [
+        "e0596",
+        "e0597",
+        "e0599"
+      ]
     },
     {
       "text": "A Codex patch that touches several files becomes one file_edit event per file, each with its own path, so a .env section is dropped.",
-      "where": ["e0700", "e0719"]
+      "where": [
+        "e0689",
+        "e0708"
+      ]
     },
     {
       "text": "Any tool call or file edit that names a sensitive file such as .env is dropped together with its result.",
-      "where": ["e0959", "e1005"]
+      "where": [
+        "e0947",
+        "e0993"
+      ]
     },
     {
       "text": "The shared store replaces a published handoff only with the same or a newer capture version.",
-      "where": ["e0965", "e1005"]
+      "where": [
+        "e0953",
+        "e0993"
+      ]
     },
     {
       "text": "relay_publish refuses to publish when a newer capture of the session is still running or failed.",
-      "where": ["e0968"]
+      "where": [
+        "e0956"
+      ]
     },
     {
       "text": "The local MCP server takes its project folder from CLAUDE_PROJECT_DIR, falling back to its working directory.",
-      "where": ["e0776"]
+      "where": [
+        "e0764"
+      ]
     },
     {
       "text": "The golden fixtures are redacted with real Jev calls.",
-      "where": ["e1074", "e1082"]
+      "where": [
+        "e1062",
+        "e1070"
+      ]
     }
   ],
   "dead_ends": [
     {
       "text": "Merging every overlapping redaction hit into one hit was dropped because it joined separate keys and redacted variable names like OPENAI_API_KEY.",
-      "where": ["e0938", "e0945"]
+      "where": [
+        "e0926",
+        "e0933"
+      ]
     },
     {
       "text": "Running the database tests against the service's own database was dropped because the tests dropped and recreated its tables.",
-      "where": ["e0563", "e0582"]
+      "where": [
+        "e0559"
+      ]
     },
     {
       "text": "The imported Codex session about MCP integration was rejected as a golden fixture because it had no tool calls.",
-      "where": ["e1053"]
+      "where": [
+        "e1041"
+      ]
     }
   ],
   "replaced_decisions": [
     {
       "text": "Check out each earlier phase commit, run mutation tests there, fix the tests and recommit each one.",
       "replaced_by": "Run mutmut once over the current code.",
-      "where": ["e0596", "e0601"]
+      "where": [
+        "e0591",
+        "e0596"
+      ]
     },
     {
       "text": "Redact the golden fixtures offline without Jev, redacting every uncertain token.",
       "replaced_by": "Redact them with real Jev.",
-      "where": ["e1062", "e1063", "e1074"]
+      "where": [
+        "e1050",
+        "e1051",
+        "e1062"
+      ]
     },
     {
       "text": "Use the imported Codex MCP-integration session as the second golden session.",
       "replaced_by": "Use the Codex browser-extension game session.",
-      "where": ["e1053"]
+      "where": [
+        "e1041"
+      ]
     }
   ]
 }
