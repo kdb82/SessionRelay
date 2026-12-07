@@ -8,6 +8,7 @@ For each decision, dead end and finding:
      citations at all has nothing to be rewritten from, so it goes straight to `unverified`.
   4. Currency (Jev), decisions only: did a later event replace it? If so it is removed,
      with no retry and no `unverified` entry, and the removal is noted in diagnostics.
+     The supported decisions are asked about together, so Jev reads the events once.
 
 A later capture of the same session uses verify_increment (plan D20): claims verified
 earlier are kept exactly as they were, with no new support check; an earlier decision is
@@ -53,7 +54,7 @@ def verify(handoff: Handoff, kept: list[Event], judge: Judge, distiller: Distill
         survivors = [checker.check_with_retry(kind, claim) for claim in getattr(handoff, list_name)]
         survivors = [s for s in survivors if s is not None]
         if kind == "decision":
-            survivors = [s for s in survivors if checker.is_current(s[0])]
+            survivors = checker.current(survivors)
         updates[list_name] = [claim for claim, _ in survivors]
         confidence |= {claim_key(kind, i): support for i, (_, support) in enumerate(survivors)}
 
@@ -96,8 +97,10 @@ def verify_increment(
                 continue  # said before: nothing new to verify or add
             seen.add(_words(claim))
             checked = checker.check_with_retry(kind, claim)
-            if checked is not None and (kind != "decision" or checker.is_current(checked[0])):
+            if checked is not None:
                 added.append(checked)
+        if kind == "decision":
+            added = checker.current(added)
         survivors = earlier + added
         lists[list_name] = [claim for claim, _ in survivors]
         confidence |= {claim_key(kind, i): support for i, (_, support) in enumerate(survivors) if support is not None}
@@ -143,15 +146,17 @@ class _Checker:
         )
         return None
 
-    def is_current(self, decision: Decision) -> bool:
-        last = max(self.position[i] for i in decision.evidence)
-        return self.still_holds(decision, self.kept[last + 1:])
+    def current(self, checked: list[tuple[Decision, float]]) -> list[tuple[Decision, float]]:
+        """The supported decisions that no kept event after their evidence replaced."""
+        asks = [(decision, max(self.position[i] for i in decision.evidence) + 1) for decision, _ in checked]
+        return [pair for pair, holds in zip(checked, self._hold(asks, self.kept)) if holds]
 
     def overturned(self, earlier: Handoff, new_kept: list[Event]) -> set[tuple[ClaimKind, int]]:
         """The (kind, index) of each earlier claim a new event overturned, noting each removal."""
         if not new_kept:
             return set()
-        gone = {("decision", i) for i, d in enumerate(earlier.decisions) if not self.still_holds(d, new_kept)}
+        holds = self._hold([(decision, 0) for decision in earlier.decisions], new_kept)
+        gone: set[tuple[ClaimKind, int]] = {("decision", i) for i, held in enumerate(holds) if not held}
         others = [(kind, i, claim) for kind, name in _LISTS[1:] for i, claim in enumerate(getattr(earlier, name))]
         answers = self.judge.outdated([_claim_text(claim) for _, _, claim in others], new_kept)
         for (kind, i, claim), answer in zip(others, answers):
@@ -161,11 +166,14 @@ class _Checker:
                 self.diagnostics.append(f"removed a {label} a later event contradicted: {_headline(claim)}")
         return gone
 
-    def still_holds(self, decision: Decision, later: list[Event]) -> bool:
-        if self.judge.replaced(decision, later) < REPLACED_AT:
-            return True
-        self.diagnostics.append(f"removed a decision a later event replaced: {decision.what}")
-        return False
+    def _hold(self, asks: list[tuple[Decision, int]], events: list[Event]) -> list[bool]:
+        """Whether each decision still holds after `events[start:]`, noting each one that does not."""
+        holds = [answer < REPLACED_AT for answer in self.judge.replaced(asks, events)]
+        self.diagnostics += [
+            f"removed a decision a later event replaced: {decision.what}"
+            for (decision, _), held in zip(asks, holds) if not held
+        ]
+        return holds
 
     def _check(self, claim: Claim) -> float | _Failure:
         if not claim.evidence or any(i not in self.by_id for i in claim.evidence):

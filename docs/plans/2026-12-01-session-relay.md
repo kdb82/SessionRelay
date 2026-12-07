@@ -467,7 +467,7 @@ class Judge:
     def trim(self, events: list[Event]) -> list[Event]
     def secret_probabilities(self, candidates: list[MaskedCandidate]) -> list[float]
     def support(self, claim_text: str, cited: list[Event]) -> float
-    def replaced(self, decision: Decision, later: list[Event]) -> float
+    def replaced(self, asks: list[tuple[Decision, int]], events: list[Event]) -> list[float]  # batched, see D24
 ```
 
 This is the only file that holds Jev question wording. Follow the TypeSafe guidance: one judgment per question, state as named JSON fields, the item being judged placed in its own question.
@@ -654,7 +654,7 @@ Rules (§5.5), for each decision, dead end and finding:
 1. **Citation:** fails if `evidence` is empty or names an ID not in `kept`.
 2. **Support:** fails if `judge.support(claim text, cited events) < SUPPORT_MIN`.
 3. A claim failing 1 or 2 is rewritten once with `rewrite_claim` and checked again. Still failing, or rewritten to `None` → `unverified` with the reason.
-4. **Currency**, for each decision that passed: `later` is every kept event after its last cited event. If `judge.replaced(decision, later) >= REPLACED_AT`, the decision is removed. No retry, not added to `unverified`, and one line is added to `diagnostics` naming the decision's `what`.
+4. **Currency**, for each decision that passed: `later` is every kept event after its last cited event. If Jev's `replaced` answer for it is `>= REPLACED_AT`, the decision is removed. The decisions are asked about together (D24). No retry, not added to `unverified`, and one line is added to `diagnostics` naming the decision's `what`.
 5. `JevError` and `DistillError` are not caught here. They fail the capture.
 
 Other handoff fields pass through unchanged.
@@ -1233,7 +1233,7 @@ def run_capture(capture_id, store, *, judge, distiller, client, full=False) -> N
 - Earlier dead ends and findings are never re-judged. Only earlier decisions get a currency check, and only against the new kept events.
 - `test_publish_local_refuses_when_a_newer_capture_failed` now forces a full capture for its failing second capture: a second capture with nothing new no longer fails, it keeps the earlier handoff.
 - Measured offline on this project's own 1,365-event session, with a counting stand-in for Jev that keeps every event: a full capture would send about 6.8M tokens to Jev and 381k to the distiller; continuing with the last 50 events new sends about 186k and 10k (2.7%), and with the last 200 new, about 971k and 50k (14%).
-- Not done: one Jev request per earlier decision is still made for the currency check; batching all earlier decisions into one request per window would cut that further.
+- Done later (D24): the currency check asked Jev once per decision; decisions now share requests.
 - **Fixes from the Phase 8 code review (2026-12-07):** earlier findings and dead ends are now checked against the new events with a new Jev judgment, `Judge.outdated` (one request per window, a question per claim), and removed when a new event contradicts them. A new claim that repeats an earlier one, verified or unverified, is dropped before verification. An incremental capture blocked by the final scan starts over as a full capture. Secret verdicts are reused even when a capture starts over, unless the pipeline version changed. Increment pieces are sized from the handoff as it stands when each is taken. Two processes upgrading an old local store at once no longer collide.
 
 ## Continuous deployment (added 2026-12-07)
@@ -1242,3 +1242,11 @@ def run_capture(capture_id, store, *, judge, distiller, client, full=False) -> N
 - `deploy/update.sh [ref]` deploys now. `deploy/install-timer.sh` installs the timer; every deploy runs it, so changes to the units ship like any other change.
 - `tests/deploy/test_auto_update.py` runs the real script against a temporary git repository with stand-ins for Docker Compose and the health check. The systemd units themselves are not tested.
 - A server deployed before this needs the timer installed once, by hand.
+
+## Capture measurement and the batched currency check (added 2026-12-07)
+
+- **Measurement.** The record's `usage` has a `stages` entry: seconds, Jev requests and Jev tokens for redact, trim, distill, verify and final scan. The capture log also gives the time to read the transcript, run the pipeline and publish.
+- **D24. Decisions share Jev requests in the currency check.** `Judge.replaced` takes every decision at once, each with the index where its later events start, and returns one probability per decision. Each window of events is sent once per batch of up to 40 decisions that came before all of it; a decision that starts inside a window is asked about the rest of that window, with any others starting at the same event. A decision is still never shown its own evidence or anything earlier. This replaces the earlier interface, `replaced(decision, later) -> float`, which sent the rest of the session once per decision.
+- **Measured on one long session** (about 1,400 to 1,500 events, real Jev and `gpt-6-luna`, prices from the live docs on 2026-12-07): verify's Jev use fell from 414 requests and 6.5M tokens to 128 requests and 0.8M tokens. A full capture went from about $0.40 and 486 s to about $0.16 and 375 s. An incremental capture of 36 new events cost about $0.02 and took 39 s.
+- Not verified: that the batched question judges as well as the single one. The two runs wrote different handoffs (the distiller is not deterministic), so they cannot be compared claim by claim. The golden tests are the check for this and have not been rerun.
+- `[tool.mutmut]` now copies `deploy/` and skips the stdio server test, which both stopped mutmut from starting.

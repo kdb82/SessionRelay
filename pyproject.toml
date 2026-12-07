@@ -47,3 +47,6 @@ markers = [
 [tool.mutmut]
 source_paths = ["src/relay/"]
 pytest_add_cli_args_test_selection = ["tests/"]
+also_copy = ["deploy/"]  # tests/deploy runs the real deploy scripts
+# This test starts relay-mcp over stdio, which needs a real stderr; mutmut's runner has none.
+pytest_add_cli_args = ["--deselect", "tests/local/test_server.py::test_relay_mcp_command_serves_over_stdio"]

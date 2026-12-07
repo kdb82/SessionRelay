@@ -3,7 +3,7 @@
   trim                  which events are worth handing off (spec §5.3)
   secret_probabilities  is an unclear token a credential? (spec §5.2, step 4)
   support               do a claim's cited events back it up? (spec §5.5)
-  replaced              did a later event replace a decision? (spec §5.5)
+  replaced              did a later event replace a decision? (spec §5.5, plan D24)
   outdated              did later events show an earlier claim is wrong? (plan D20)
   same_point            do two statements make the same point? (the golden tests, plan Task 19)
 
@@ -33,7 +33,7 @@ TOOL_OUTPUT_TAIL = 2_000
 _STATE_BUDGET = MAX_QUESTION_TOKENS * 3 // 4
 _REQUEST_BUDGET = MAX_REQUEST_TOKENS * 3 // 4
 _EVENTS_PER_TRIM_REQUEST = 100
-_CLAIMS_BUDGET = 4_000    # tokens of earlier claims shown beside each window of events in `outdated`
+_CLAIMS_BUDGET = 4_000    # tokens of claims shown beside each window of events in `replaced` and `outdated`
 _CLAIMS_PER_REQUEST = 40
 
 _SESSION_NOTE = (
@@ -127,23 +127,44 @@ class Judge:
         )
         return self.jev.ask(state, {"supported": question})["supported"]
 
-    def replaced(self, decision: Decision, later: list[Event]) -> float:
-        """P(a later event replaced the decision). Asked over windows of events; the highest answer wins."""
-        if not later:
-            return 0.0
-        question = Question(
-            text="Does any event in `later_events` replace or reverse `decision`?",
-            true_when="A later event chooses a different approach, undoes the decision, or says it no longer holds.",
-            false_when="Later events follow the decision, build on it, or are unrelated to it.",
-        )
-        highest = 0.0
-        for window in _batches(later, _event_view, _STATE_BUDGET, 200):
-            state = {
-                "about": _SESSION_NOTE,
-                "decision": {"what": decision.what, "why": decision.why},
-                "later_events": [_event_view(e) | {"id": e.id} for e in window],
-            }
-            highest = max(highest, self.jev.ask(state, {"replaced": question})["replaced"])
+    def replaced(self, asks: list[tuple[Decision, int]], events: list[Event]) -> list[float]:
+        """P(a later event replaced the decision), one per decision, in order; the highest answer
+        over its later events wins. Each decision comes with where its later events start: only
+        `events[start:]` count for it, so it is never shown its own evidence or what came before.
+
+        Jev reads a request's events once however many questions go with them, so decisions
+        share requests (plan D24). Every window of events is sent once for the decisions that
+        came before all of it, and a decision that starts inside a window is asked about the
+        rest of that window, together with any others that start at the same event."""
+        highest = [0.0] * len(asks)
+        window_start = 0
+        for window in _batches(events, _event_view, _STATE_BUDGET - _CLAIMS_BUDGET, 200):
+            window_end = window_start + len(window)
+            by_first_later: dict[int, list[int]] = {}
+            for i, (_, start) in enumerate(asks):
+                if start < window_end:
+                    by_first_later.setdefault(max(start, window_start), []).append(i)
+            for first, indexes in sorted(by_first_later.items()):
+                later = [_event_view(e) | {"id": e.id} for e in events[first:window_end]]
+                for batch in _batches(indexes, lambda i: _decision_view(asks[i][0]), _CLAIMS_BUDGET, _CLAIMS_PER_REQUEST):
+                    state = {
+                        "about": _SESSION_NOTE,
+                        "decisions": {f"d{i}": _decision_view(asks[i][0]) for i in batch},
+                        "later_events": later,
+                    }
+                    questions = {
+                        f"rep{i}": Question(
+                            text=f"Does any event in `later_events` replace or reverse `decisions.d{i}`?",
+                            true_when="A later event chooses a different approach, undoes the decision, "
+                                      "or says it no longer holds.",
+                            false_when="Later events follow the decision, build on it, or are unrelated to it.",
+                        )
+                        for i in batch
+                    }
+                    answers = self.jev.ask(state, questions)
+                    for i in batch:
+                        highest[i] = max(highest[i], answers[f"rep{i}"])
+            window_start = window_end
         return highest
 
     def outdated(self, claims: list[str], later: list[Event]) -> list[float]:
@@ -186,6 +207,10 @@ class Judge:
 def _event_view(event: Event) -> dict:
     """What Jev sees of one event: long text cut to its head and tail."""
     return {"kind": event.kind, "text": _cut(event.text)}
+
+
+def _decision_view(decision: Decision) -> dict:
+    return {"what": decision.what, "why": decision.why}
 
 
 def _cut(text: str) -> str:

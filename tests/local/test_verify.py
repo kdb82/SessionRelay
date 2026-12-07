@@ -16,7 +16,7 @@ def jev(support: float = 0.9, replaced: float = 0.1, calls: list | None = None, 
             calls.append((qid, state))
         if qid.startswith("out"):
             return outdated
-        return replaced if qid == "replaced" else support
+        return replaced if qid.startswith("rep") else support
     return Judge(FakeJev(answer))
 
 
@@ -83,14 +83,14 @@ def test_currency_only_looks_at_later_events():
     calls: list = []
     verify(make_handoff(decisions=[Decision(what="d", why="w", evidence=["e0002", "e0005"])]), KEPT, jev(calls=calls),
            FakeDistiller([]))
-    later = [state for qid, state in calls if qid == "replaced"][0]["later_events"]
+    later = [state for qid, state in calls if qid.startswith("rep")][0]["later_events"]
     assert [e["id"] for e in later] == ["e0006", "e0007", "e0008"]
 
 
 def test_confidence_keys_match_final_indexes():
     def answer(state, qid, question):
-        if qid == "replaced":
-            return 0.9 if state["decision"]["what"] == "First" else 0.0
+        if qid.startswith("rep"):
+            return 0.9 if state["decisions"]["d" + qid[3:]]["what"] == "First" else 0.0
         return 0.8
     decisions = [Decision(what="First", why="w", evidence=["e0001"]), Decision(what="Second", why="w", evidence=["e0004"])]
     result = verify(make_handoff(decisions=decisions), KEPT, Judge(FakeJev(answer)), FakeDistiller([]))
@@ -165,7 +165,7 @@ def test_earlier_claims_pass_through_untouched_without_a_support_call():
     assert (result.handoff.title, result.handoff.summary) == ("Now", "More happened.")
     assert result.claim_confidence == {"decision:0": 0.95, "dead_end:0": 0.85, "finding:0": 0.75}
     assert [qid for qid, _ in calls if qid == "supported"] == []  # earlier claims are not re-checked for support
-    assert [qid for qid, _ in calls] == ["replaced", "out0", "out1"]  # only: did a new event overturn an earlier claim?
+    assert [qid for qid, _ in calls] == ["rep0", "out0", "out1"]  # only: did a new event overturn an earlier claim?
     assert [e["id"] for e in calls[0][1]["later_events"]] == ["e0006", "e0007", "e0008"]
 
 
@@ -219,7 +219,7 @@ def outdated_jev(wrong: set[str], calls: list | None = None) -> Judge:
             calls.append((qid, state))
         if qid.startswith("out"):
             return 0.9 if any(text in state["claims"]["c" + qid[3:]] for text in wrong) else 0.1
-        return 0.1 if qid == "replaced" else 0.9
+        return 0.1 if qid.startswith("rep") else 0.9
     return Judge(FakeJev(answer))
 
 
@@ -258,3 +258,84 @@ def test_claim_repeated_from_an_earlier_capture_is_not_added_again():
     assert result.handoff.findings == [OLD_FINDING, fresh]
     assert [u.claim for u in result.unverified] == [OLD_UNVERIFIED.claim]
     assert [state["claim"] for qid, state in calls if qid == "supported"] == ["Finding: Jitter spreads retries"]
+
+
+# --- one request for many decisions ------------------------------------------------------
+
+def counting_jev(replaced: set[str] = frozenset()) -> tuple[Judge, FakeJev]:
+    """Supports everything and says the named decisions were replaced."""
+    def answer(state, qid, question):
+        if qid.startswith("rep"):
+            return 0.9 if state["decisions"]["d" + qid[3:]]["what"] in replaced else 0.1
+        return 0.1 if qid.startswith("out") else 0.9
+    fake = FakeJev(answer)
+    return Judge(fake), fake
+
+
+def currency_requests(fake: FakeJev) -> list[tuple[list[str], list[str]]]:
+    """For each "was it replaced" request: the decisions asked about, and the later events shown."""
+    return [
+        (sorted(d["what"] for d in state["decisions"].values()), [e["id"] for e in state["later_events"]])
+        for state, questions in fake.requests if "decisions" in state
+    ]
+
+
+def test_decisions_that_end_at_the_same_event_are_checked_in_one_request():
+    decisions = [
+        Decision(what="First", why="w", evidence=["e0002"]),
+        Decision(what="Second", why="w", evidence=["e0001", "e0002"]),
+        Decision(what="Third", why="w", evidence=["e0006"]),
+    ]
+    judge, fake = counting_jev(replaced={"Second"})
+    result = verify(make_handoff(decisions=decisions), KEPT, judge, FakeDistiller([]))
+    assert currency_requests(fake) == [
+        (["First", "Second"], ["e0003", "e0004", "e0005", "e0006", "e0007", "e0008"]),
+        (["Third"], ["e0007", "e0008"]),
+    ]
+    assert [d.what for d in result.handoff.decisions] == ["First", "Third"]
+    assert result.claim_confidence == {"decision:0": 0.9, "decision:1": 0.9}
+    assert result.diagnostics == ["removed a decision a later event replaced: Second"]
+
+
+def test_a_decision_that_failed_support_is_not_checked_for_currency():
+    def answer(state, qid, question):
+        if qid == "supported":
+            return 0.2 if "Weak" in state["claim"] else 0.9
+        return 0.1
+    fake = FakeJev(answer)
+    decisions = [Decision(what="Weak", why="w", evidence=["e0002"]), Decision(what="Solid", why="w", evidence=["e0002"])]
+    result = verify(make_handoff(decisions=decisions), KEPT, Judge(fake), FakeDistiller([make_handoff()]))
+    assert [what for whats, _ in currency_requests(fake) for what in whats] == ["Solid"]
+    assert [u.claim.what for u in result.unverified] == ["Weak"]
+
+
+def test_every_earlier_decision_is_checked_against_the_new_events_in_one_request():
+    second = Decision(what="Cap at 5 tries", why="Limits", evidence=["e0003"])
+    previous = previous_record(decisions=[OLD_DECISION, second])
+    judge, fake = counting_jev(replaced={"Cap at 5 tries"})
+    result = verify_increment(previous, make_handoff(), KEPT, NEW_KEPT, judge, FakeDistiller([]))
+    assert currency_requests(fake) == [(["Cap at 5 tries", "Use backoff"], ["e0006", "e0007", "e0008"])]
+    assert result.handoff.decisions == [OLD_DECISION]
+    assert result.diagnostics == ["removed a decision a later event replaced: Cap at 5 tries"]
+
+
+def test_new_decisions_are_checked_together_against_the_events_after_their_evidence():
+    new = [
+        Decision(what="Add jitter", why="Spread load", evidence=["e0006"]),
+        Decision(what="Log each retry", why="Debugging", evidence=["e0006"]),
+        Decision(what="Use backoff", why="Said before", evidence=["e0006"]),  # a repeat: dropped unchecked
+    ]
+    judge, fake = counting_jev(replaced={"Log each retry"})
+    result = verify_increment(previous_record(), make_handoff(decisions=new), KEPT, NEW_KEPT, judge, FakeDistiller([]))
+    assert currency_requests(fake) == [
+        (["Use backoff"], ["e0006", "e0007", "e0008"]),                 # the earlier decision, against the new events
+        (["Add jitter", "Log each retry"], ["e0007", "e0008"]),        # the new ones, after their evidence
+    ]
+    assert [d.what for d in result.handoff.decisions] == ["Use backoff", "Add jitter"]
+    assert result.claim_confidence["decision:1"] == 0.9 and "decision:2" not in result.claim_confidence
+    assert result.diagnostics == ["removed a decision a later event replaced: Log each retry"]
+
+
+def test_earlier_finding_contradicted_exactly_at_the_threshold_is_removed():
+    result = verify_increment(previous_record(), make_handoff(), KEPT, NEW_KEPT, jev(outdated=REPLACED_AT), FakeDistiller([]))
+    assert result.handoff.findings == [] and result.handoff.dead_ends == []

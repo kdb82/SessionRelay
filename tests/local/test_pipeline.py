@@ -24,7 +24,7 @@ def session(*texts: str) -> CapturedSession:
 
 
 def judge(answer=None) -> Judge:
-    return Judge(FakeJev(answer or (lambda state, qid, q: 0.1 if qid == "replaced" or qid.startswith("out") else 0.9)))
+    return Judge(FakeJev(answer or (lambda state, qid, q: 0.1 if qid.startswith("rep") or qid.startswith("out") else 0.9)))
 
 
 GOOD = make_handoff(
@@ -94,7 +94,7 @@ def test_distiller_echoing_a_new_token_blocks_publish():
 
 
 def test_usage_reports_totals_and_jev_deltas():
-    fake = FakeJev(lambda state, qid, q: 0.1 if qid == "replaced" or qid.startswith("out") else 0.9)
+    fake = FakeJev(lambda state, qid, q: 0.1 if qid.startswith("rep") or qid.startswith("out") else 0.9)
     fake.requests_made, fake.tokens_used = 5, 100  # earlier captures with the same Jev
     distiller = FakeDistiller([GOOD])
     record = run_pipeline(session("a", "b"), Judge(fake), distiller, relay_id="r", capture_version=1).record
@@ -178,7 +178,7 @@ def first_capture(*texts: str) -> Previous:
 
 
 def continue_capture(previous: Previous, texts=FIRST_TEXTS + MORE_TEXTS, answer=None, handoffs=(ADDED,)):
-    fake_jev = FakeJev(answer or (lambda state, qid, q: 0.1 if qid == "replaced" or qid.startswith("out") else 0.9))
+    fake_jev = FakeJev(answer or (lambda state, qid, q: 0.1 if qid.startswith("rep") or qid.startswith("out") else 0.9))
     distiller = FakeDistiller(list(handoffs))
     result = run_pipeline(session(*texts), Judge(fake_jev), distiller, relay_id="r", capture_version=2, previous=previous)
     return result, fake_jev, distiller
@@ -221,8 +221,8 @@ def test_earlier_decision_replaced_by_new_events_is_dropped_and_noted():
     update = ADDED.model_copy(update={"dead_ends": [dead_end]})
 
     def answer(state, qid, q):
-        if qid == "replaced":
-            return 0.9 if state["decision"]["what"] == "Use backoff" else 0.1
+        if qid.startswith("rep"):
+            return 0.9 if state["decisions"]["d" + qid[3:]]["what"] == "Use backoff" else 0.1
         return 0.1 if qid.startswith("out") else 0.9
 
     result, _, _ = continue_capture(first_capture(), answer=answer, handoffs=(update,))
