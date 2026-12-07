@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime
 
 from relay.common.events import Event
@@ -10,10 +11,15 @@ NOW = datetime(2026, 12, 1, tzinfo=UTC)
 KEPT = [Event(id=f"e{n:04d}", kind="assistant_message", timestamp=NOW, text=f"step {n}") for n in range(1, 9)]
 
 
+def subject(question) -> str:
+    """The claim or decision a "did a later event change it" question is about, as its text gives it."""
+    return re.search(r'the (?:claim|decision) "(.*?)"(?: describes|, made because)', question.text, re.S).group(1)
+
+
 def jev(support: float = 0.9, replaced: float = 0.1, calls: list | None = None, outdated: float = 0.1) -> Judge:
     def answer(state, qid, question):
         if calls is not None:
-            calls.append((qid, state))
+            calls.append((qid, state, question))
         if qid.startswith("out"):
             return outdated
         return replaced if qid.startswith("rep") else support
@@ -83,14 +89,14 @@ def test_currency_only_looks_at_later_events():
     calls: list = []
     verify(make_handoff(decisions=[Decision(what="d", why="w", evidence=["e0002", "e0005"])]), KEPT, jev(calls=calls),
            FakeDistiller([]))
-    later = [state for qid, state in calls if qid.startswith("rep")][0]["later_events"]
+    later = [state for qid, state, _ in calls if qid.startswith("rep")][0]["later_events"]
     assert [e["id"] for e in later] == ["e0006", "e0007", "e0008"]
 
 
 def test_confidence_keys_match_final_indexes():
     def answer(state, qid, question):
         if qid.startswith("rep"):
-            return 0.9 if state["decisions"]["d" + qid[3:]]["what"] == "First" else 0.0
+            return 0.9 if subject(question) == "First" else 0.0
         return 0.8
     decisions = [Decision(what="First", why="w", evidence=["e0001"]), Decision(what="Second", why="w", evidence=["e0004"])]
     result = verify(make_handoff(decisions=decisions), KEPT, Judge(FakeJev(answer)), FakeDistiller([]))
@@ -128,7 +134,7 @@ def test_support_is_asked_about_the_claim_with_cited_events_in_session_order():
     calls: list = []
     claim = DeadEnd(approach="Fixed delay", why_dropped="Too slow", evidence=["e10000", "e9999"])
     verify(make_handoff(dead_ends=[claim]), kept, jev(calls=calls), FakeDistiller([]))
-    state = [state for qid, state in calls if qid == "supported"][0]
+    state = [state for qid, state, _ in calls if qid == "supported"][0]
     assert "Fixed delay" in state["claim"] and "Too slow" in state["claim"]
     assert [e["id"] for e in state["cited_events"]] == ["e9999", "e10000"]
 
@@ -164,8 +170,8 @@ def test_earlier_claims_pass_through_untouched_without_a_support_call():
         [OLD_DECISION], [OLD_DEAD_END], [OLD_FINDING])
     assert (result.handoff.title, result.handoff.summary) == ("Now", "More happened.")
     assert result.claim_confidence == {"decision:0": 0.95, "dead_end:0": 0.85, "finding:0": 0.75}
-    assert [qid for qid, _ in calls if qid == "supported"] == []  # earlier claims are not re-checked for support
-    assert [qid for qid, _ in calls] == ["rep0", "out0", "out1"]  # only: did a new event overturn an earlier claim?
+    assert [qid for qid, _, _ in calls if qid == "supported"] == []  # earlier claims are not re-checked for support
+    assert [qid for qid, _, _ in calls] == ["rep0", "out0", "out1"]  # only: did a new event overturn an earlier claim?
     assert [e["id"] for e in calls[0][1]["later_events"]] == ["e0006", "e0007", "e0008"]
 
 
@@ -216,9 +222,9 @@ def outdated_jev(wrong: set[str], calls: list | None = None) -> Judge:
     """Supports everything, replaces nothing, and says the named earlier claims are now wrong."""
     def answer(state, qid, question):
         if calls is not None:
-            calls.append((qid, state))
+            calls.append((qid, state, question))
         if qid.startswith("out"):
-            return 0.9 if any(text in state["claims"]["c" + qid[3:]] for text in wrong) else 0.1
+            return 0.9 if any(text in subject(question) for text in wrong) else 0.1
         return 0.1 if qid.startswith("rep") else 0.9
     return Judge(FakeJev(answer))
 
@@ -240,11 +246,10 @@ def test_earlier_dead_end_that_new_events_revive_is_removed():
 def test_earlier_findings_and_dead_ends_are_checked_in_one_request_against_the_new_events():
     calls: list = []
     verify_increment(previous_record(), make_handoff(), KEPT, NEW_KEPT, outdated_jev(set(), calls), FakeDistiller([]))
-    claim_requests = [state for qid, state in calls if "claims" in state]
-    assert len({id(s) for s in claim_requests}) == 1
-    assert sorted(claim_requests[0]["claims"].values()) == [
-        "Finding: 503 under load", "Tried and dropped: Cron retry. Why it was dropped: Too slow"]
-    assert [e["id"] for e in claim_requests[0]["later_events"]] == ["e0006", "e0007", "e0008"]
+    assert claim_requests(calls) == [
+        (["Finding: 503 under load", "Tried and dropped: Cron retry. Why it was dropped: Too slow"],
+         ["e0006", "e0007", "e0008"]),
+    ]
 
 
 def test_claim_repeated_from_an_earlier_capture_is_not_added_again():
@@ -257,7 +262,7 @@ def test_claim_repeated_from_an_earlier_capture_is_not_added_again():
     assert result.handoff.decisions == [OLD_DECISION]
     assert result.handoff.findings == [OLD_FINDING, fresh]
     assert [u.claim for u in result.unverified] == [OLD_UNVERIFIED.claim]
-    assert [state["claim"] for qid, state in calls if qid == "supported"] == ["Finding: Jitter spreads retries"]
+    assert [state["claim"] for qid, state, _ in calls if qid == "supported"] == ["Finding: Jitter spreads retries"]
 
 
 # --- one request for many decisions ------------------------------------------------------
@@ -266,7 +271,7 @@ def counting_jev(replaced: set[str] = frozenset()) -> tuple[Judge, FakeJev]:
     """Supports everything and says the named decisions were replaced."""
     def answer(state, qid, question):
         if qid.startswith("rep"):
-            return 0.9 if state["decisions"]["d" + qid[3:]]["what"] in replaced else 0.1
+            return 0.9 if subject(question) in replaced else 0.1
         return 0.1 if qid.startswith("out") else 0.9
     fake = FakeJev(answer)
     return Judge(fake), fake
@@ -275,8 +280,8 @@ def counting_jev(replaced: set[str] = frozenset()) -> tuple[Judge, FakeJev]:
 def currency_requests(fake: FakeJev) -> list[tuple[list[str], list[str]]]:
     """For each "was it replaced" request: the decisions asked about, and the later events shown."""
     return [
-        (sorted(d["what"] for d in state["decisions"].values()), [e["id"] for e in state["later_events"]])
-        for state, questions in fake.requests if "decisions" in state
+        (sorted(subject(q) for q in questions.values()), [e["id"] for e in state["later_events"]])
+        for state, questions in fake.requests if all(qid.startswith("rep") for qid in questions)
     ]
 
 
@@ -345,8 +350,11 @@ def test_earlier_finding_contradicted_exactly_at_the_threshold_is_removed():
 
 def claim_requests(calls: list) -> list[tuple[list[str], list[str]]]:
     """For each "is it still true" request: the claims asked about, and the later events shown."""
-    states = {id(state): state for _, state in calls if "claims" in state}
-    return [(sorted(s["claims"].values()), [e["id"] for e in s["later_events"]]) for s in states.values()]
+    requests: dict[int, tuple[list[str], dict]] = {}
+    for qid, state, question in calls:
+        if qid.startswith("out"):
+            requests.setdefault(id(state), ([], state))[0].append(subject(question))
+    return [(sorted(claims), [e["id"] for e in state["later_events"]]) for claims, state in requests.values()]
 
 
 CRON = DeadEnd(approach="Cron retry", why_dropped="Too slow", evidence=["e0003"])
@@ -395,7 +403,7 @@ def test_claim_that_failed_support_is_not_checked_for_contradiction():
     calls: list = []
 
     def answer(state, qid, question):
-        calls.append((qid, state))
+        calls.append((qid, state, question))
         if qid == "supported":
             return 0.2 if "Weak" in state["claim"] else 0.9
         return 0.1

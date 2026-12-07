@@ -330,13 +330,16 @@ def test_replaced_sends_exact_state_and_question():
     answers = Judge(fake).replaced([(decision("Use backoff", "Load spikes"), 0)], [event(2, "kept backoff")])
     assert answers == [0.2]
     assert fake.requests == [(
+        # The decision is listed in the state and also written into its own question (plan D29).
         {
             "about": SESSION_NOTE,
             "decisions": {"d0": {"what": "Use backoff", "why": "Load spikes"}},
             "later_events": [{"kind": "assistant_message", "text": "kept backoff", "id": "e0002"}],
         },
         {"rep0": Question(
-            text="Does any event in `later_events` replace or reverse `decisions.d0`?", **REPLACED_QUESTION,
+            text='Does any event in `later_events` replace or reverse the decision "Use backoff", made because '
+                 '"Load spikes"?',
+            **REPLACED_QUESTION,
         )},
     )]
 
@@ -349,7 +352,8 @@ def test_replaced_asks_about_decisions_with_the_same_later_events_in_one_request
     assert asked(fake.requests) == [(["rep0", "rep1", "rep2"], ["e0001", "e0002"])]
     state, questions = fake.requests[0]
     assert state["decisions"] == {f"d{i}": {"what": what, "why": "w"} for i, what in enumerate("abc")}
-    assert questions["rep2"].text == "Does any event in `later_events` replace or reverse `decisions.d2`?"
+    assert [q.text for q in questions.values()] == [
+        f'Does any event in `later_events` replace or reverse the decision "{what}", made because "w"?' for what in "abc"]
 
 
 def test_replaced_shows_each_decision_only_the_events_after_its_start():
@@ -362,6 +366,7 @@ def test_replaced_shows_each_decision_only_the_events_after_its_start():
         (["rep3"], ["e0004"]),
     ]
     assert [sorted(state["decisions"]) for state, _ in fake.requests] == [["d0"], ["d1", "d2"], ["d3"]]
+    assert ['"c"' in q.text for q in fake.requests[1][1].values()] == [False, True]  # rep1 is b, rep2 is c
 
 
 def test_replaced_decision_with_no_later_events_is_not_asked_about():
@@ -471,10 +476,14 @@ def test_outdated_sends_exact_state_and_one_question_per_claim():
                               "id": "e0007"}],
         },
         {f"out{i}": Question(
-            text=f"Does any event in `later_events` show that `claims.c{i}` is wrong or no longer true?",
-            true_when="A later event contradicts the claim, reverses it, or shows it was a mistake.",
-            false_when="Later events agree with the claim, build on it, or have nothing to do with it.",
-        ) for i in (0, 1)},
+            text=f'Does any event in `later_events` change what the claim "{claim}" describes, so that it no longer '
+                 "describes how things are?",
+            true_when="The claim describes how something is (what exists, how it works, how it is set up, what "
+                      "fails), and a later event makes that different.",
+            false_when="Later events leave things as the claim describes. A claim that records something done or "
+                       "measured at one point (a commit, a test run, a count) still holds when later commits, "
+                       "runs or counts follow it.",
+        ) for i, claim in enumerate(["Finding: 503s come from the load balancer", "Finding: the pool is too small"])},
     )]
 
 
@@ -504,8 +513,10 @@ def test_outdated_shows_each_claim_only_the_events_after_its_start():
     events = [event(n, "x") for n in range(1, 5)]
     answers = Judge(fake).outdated([("Finding: a", 0), ("Finding: b", 2), ("Finding: c", 2), ("Finding: d", 4)], events)
     assert answers == [0.9, 0.9, 0.9, 0.0]  # nothing came after the last one, so it is not asked about
-    assert [(sorted(questions), sorted(state["claims"]), [e["id"] for e in state["later_events"]])
-            for state, questions in fake.requests] == [
-        (["out0"], ["c0"], ["e0001", "e0002", "e0003", "e0004"]),
-        (["out1", "out2"], ["c1", "c2"], ["e0003", "e0004"]),
+    assert asked(fake.requests) == [
+        (["out0"], ["e0001", "e0002", "e0003", "e0004"]),
+        (["out1", "out2"], ["e0003", "e0004"]),
     ]
+    assert [state["claims"] for state, _ in fake.requests] == [
+        {"c0": "Finding: a"}, {"c1": "Finding: b", "c2": "Finding: c"}]
+    assert ['"Finding: c"' in q.text for q in fake.requests[1][1].values()] == [False, True]

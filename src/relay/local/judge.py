@@ -132,29 +132,43 @@ class Judge:
         over its later events wins. Each decision comes with where its later events start: only
         `events[start:]` count for it, so it is never shown its own evidence or what came before."""
         return self._ask_about_later(
-            [(_decision_view(decision), start) for decision, start in asks], events, "decisions", "d", "rep",
-            lambda i: Question(
-                text=f"Does any event in `later_events` replace or reverse `decisions.d{i}`?",
+            asks, events, "decisions", "d", "rep", _decision_view,
+            lambda decision: Question(
+                text=f'Does any event in `later_events` replace or reverse the decision "{decision.what}", made '
+                     f'because "{decision.why}"?',
                 true_when="A later event chooses a different approach, undoes the decision, or says it no longer holds.",
                 false_when="Later events follow the decision, build on it, or are unrelated to it.",
             ),
         )
 
     def outdated(self, asks: list[tuple[str, int]], events: list[Event]) -> list[float]:
-        """P(a later event shows the claim is wrong or no longer true), one per claim, in order.
-        Each claim comes with where its later events start, as in `replaced`."""
+        """P(a later event changes what the claim describes), one per claim, in order.
+        Each claim comes with where its later events start, as in `replaced`.
+
+        The question asks about change, not contradiction: asked whether a claim "is wrong or no
+        longer true", Jev also said yes to records of what happened, such as an earlier test
+        count once a later run printed a different one (plan D28)."""
         return self._ask_about_later(
-            asks, events, "claims", "c", "out",
-            lambda i: Question(
-                text=f"Does any event in `later_events` show that `claims.c{i}` is wrong or no longer true?",
-                true_when="A later event contradicts the claim, reverses it, or shows it was a mistake.",
-                false_when="Later events agree with the claim, build on it, or have nothing to do with it.",
+            asks, events, "claims", "c", "out", str,
+            lambda claim: Question(
+                text=f'Does any event in `later_events` change what the claim "{claim}" describes, so that it no '
+                     "longer describes how things are?",
+                true_when="The claim describes how something is (what exists, how it works, how it is set up, what "
+                          "fails), and a later event makes that different.",
+                false_when="Later events leave things as the claim describes. A claim that records something done or "
+                           "measured at one point (a commit, a test run, a count) still holds when later commits, "
+                           "runs or counts follow it.",
             ),
         )
 
     def _ask_about_later(self, asks: list[tuple[object, int]], events: list[Event], key: str, name: str,
-                         question_id: str, question) -> list[float]:
+                         question_id: str, view, question) -> list[float]:
         """One question per item about the events after its start; the highest answer wins.
+
+        Each item is listed in the state (as `view` shows it) and also written into its own
+        question. Measured on real Jev, either one alone inflates every answer: named only by
+        an ID in the list, or written only into the question, unaffected items crossed the bar
+        (plan D29).
 
         Jev reads a request's events once however many questions go with them, so items share
         requests (plan D24). Every window of events is sent once for the items that came before
@@ -170,9 +184,9 @@ class Judge:
                     by_first_later.setdefault(max(start, window_start), []).append(i)
             for first, indexes in sorted(by_first_later.items()):
                 later = [_event_view(e) | {"id": e.id} for e in events[first:window_end]]
-                for batch in _batches(indexes, lambda i: asks[i][0], _CLAIMS_BUDGET, _CLAIMS_PER_REQUEST):
-                    state = {"about": _SESSION_NOTE, key: {f"{name}{i}": asks[i][0] for i in batch}, "later_events": later}
-                    answers = self.jev.ask(state, {f"{question_id}{i}": question(i) for i in batch})
+                for batch in _batches(indexes, lambda i: view(asks[i][0]), _CLAIMS_BUDGET, _CLAIMS_PER_REQUEST):
+                    state = {"about": _SESSION_NOTE, key: {f"{name}{i}": view(asks[i][0]) for i in batch}, "later_events": later}
+                    answers = self.jev.ask(state, {f"{question_id}{i}": question(asks[i][0]) for i in batch})
                     for i in batch:
                         highest[i] = max(highest[i], answers[f"{question_id}{i}"])
             window_start = window_end
