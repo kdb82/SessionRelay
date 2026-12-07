@@ -10,8 +10,9 @@ APP=/opt/relay/app
 ENV_FILE=/opt/relay/.env
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y docker.io docker-compose-v2 git
+# Other first-boot jobs can hold the package lock for a few minutes; wait for it.
+apt-get -o DPkg::Lock::Timeout=600 update -y
+apt-get -o DPkg::Lock::Timeout=600 install -y docker.io docker-compose-v2 git
 systemctl enable --now docker
 
 # 1 GB of memory is tight while the image builds; a swap file keeps the build from failing.

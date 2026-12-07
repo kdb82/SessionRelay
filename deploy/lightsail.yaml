@@ -67,16 +67,20 @@ Resources:
           Status: Enabled
           AutoSnapshotAddOnRequest:
             SnapshotTimeOfDay: "08:00"
+      # Lightsail runs this with /bin/sh after its own setup lines, so it only writes a
+      # bash script and starts it. Everything is logged to /var/log/relay-bootstrap.log.
       UserData: !Sub |
+        cat > /root/relay-launch.sh <<'RELAY_LAUNCH'
         #!/bin/bash
-        exec > /var/log/relay-bootstrap.log 2>&1
         set -euxo pipefail
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update -y
-        apt-get install -y git
+        apt-get -o DPkg::Lock::Timeout=600 update -y
+        apt-get -o DPkg::Lock::Timeout=600 install -y git
         mkdir -p /opt/relay
         git clone --depth 1 --branch "${GitRef}" "${RepositoryUrl}" /opt/relay/app
         RELAY_DOMAIN="${DomainName}" bash /opt/relay/app/deploy/bootstrap.sh
+        RELAY_LAUNCH
+        bash /root/relay-launch.sh > /var/log/relay-bootstrap.log 2>&1
       Tags:
         - Key: project
           Value: session-relay
