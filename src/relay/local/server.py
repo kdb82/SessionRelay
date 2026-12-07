@@ -139,7 +139,7 @@ def main() -> None:
     config = load_config()
     # Claude Code tells a stdio server its project folder; Codex starts it in the session's folder.
     cwd = Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
-    server = build_server(args.tool, SessionStore(config.home), ServiceClient(config.service_url), cwd,
+    server = build_server(args.tool, SessionStore(config.home), ServiceClient(config.service_url, token=os.environ.get("RELAY_TOKEN")), cwd,
                           hooks_available=True)
     server.run("stdio")
 

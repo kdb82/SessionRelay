@@ -9,12 +9,18 @@ JSON endpoints (plan D2), used only by local relays:
 
 MCP over HTTP at /mcp, with the three read tools only. Publishing and removing are not
 agent tools (spec §4).
+
+Every route above needs a member's token in "Authorization: Bearer <token>" (plan D12, D16),
+and acts as that member: it sees and changes only their team's handoffs. GET /healthz is the
+only open route.
 """
 
 import os
+from collections.abc import Callable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel
 
@@ -29,7 +35,7 @@ from relay.common.reference import (
     render_search,
 )
 from relay.service.embeddings import EmbeddingError, OpenAIEmbedder
-from relay.service.store import HandoffStore, NotFound, NotOwner
+from relay.service.store import HandoffStore, Member, NotFound, NotOwner
 
 PORT = 8787
 
@@ -56,28 +62,31 @@ class EvidenceBody(BaseModel):
     event_ids: list[str]
 
 
-def build_mcp_server(store: HandoffStore) -> MCPServer:
+def build_mcp_server(store: HandoffStore, current_member: Callable[[], Member]) -> MCPServer:
+    """The three read tools. Each call acts as current_member(), the member whose token the request carried."""
     server = MCPServer("session-relay")
 
     @server.tool(description=SEARCH_HANDOFFS_DESCRIPTION)
     def search_handoffs(
         query: str | None = None, files: list[str] | None = None, repo: str | None = None, limit: int = 10
     ) -> str:
-        return render_search(store.search(query, files, repo, limit))
+        return render_search(store.search(current_member(), query, files, repo, limit))
 
     @server.tool(description=GET_HANDOFF_DESCRIPTION)
     def get_handoff(id: str, include_unverified: bool = False) -> str:
-        return render_handoff(id, store.get(id), include_unverified=include_unverified)
+        return render_handoff(id, store.get(current_member(), id), include_unverified=include_unverified)
 
     @server.tool(description=GET_EVIDENCE_DESCRIPTION)
     def get_evidence(handoff_id: str, event_ids: list[str]) -> str:
-        return render_evidence(handoff_id, store.get(handoff_id), store.evidence(handoff_id, event_ids))
+        member = current_member()
+        return render_evidence(handoff_id, store.get(member, handoff_id), store.evidence(member, handoff_id, event_ids))
 
     return server
 
 
 def create_app(store: HandoffStore) -> FastAPI:
-    mcp_server = build_mcp_server(store)
+    mcp_member: ContextVar[Member] = ContextVar("mcp_member")
+    mcp_server = build_mcp_server(store, mcp_member.get)
     mcp_app = mcp_server.streamable_http_app(
         streamable_http_path="/",
         stateless_http=True,
@@ -92,28 +101,50 @@ def create_app(store: HandoffStore) -> FastAPI:
 
     app = FastAPI(title="Session Relay", lifespan=lifespan)
 
+    def signed_in(authorization: str | None = Header(default=None)) -> Member:
+        member = _member_for(store, authorization)
+        if member is None:
+            raise HTTPException(status_code=401, detail=_NOT_SIGNED_IN, headers={"WWW-Authenticate": "Bearer"})
+        return member
+
+    async def mcp_with_auth(scope, receive, send):
+        """The MCP app, reached only with a valid token; its tools then act as that member."""
+        if scope["type"] != "http":
+            return await mcp_app(scope, receive, send)
+        headers = {name.lower(): value for name, value in scope.get("headers", [])}
+        member = _member_for(store, headers.get(b"authorization", b"").decode("latin-1") or None)
+        if member is None:
+            response = Response(status_code=401, content=_NOT_SIGNED_IN, headers={"WWW-Authenticate": "Bearer"})
+            return await response(scope, receive, send)
+        mcp_member.set(member)
+        await mcp_app(scope, receive, send)
+
+    @app.get("/healthz")
+    def healthz() -> dict:
+        return {"ok": True}
+
     @app.post("/v1/handoffs")
-    def publish(body: PublishBody) -> dict:
-        return {"id": _call(store.publish, body.record, body.evidence)}
+    def publish(body: PublishBody, member: Member = Depends(signed_in)) -> dict:
+        return {"id": _call(store.publish, member, body.record, body.evidence)}
 
     @app.post("/v1/handoffs/unpublish", status_code=204)
-    def unpublish(body: UnpublishBody) -> Response:
-        _call(store.unpublish, body.tool, body.session_id, body.owner_relay_id)
+    def unpublish(body: UnpublishBody, member: Member = Depends(signed_in)) -> Response:
+        _call(store.unpublish, member, body.tool, body.session_id, body.owner_relay_id)
         return Response(status_code=204)
 
     @app.post("/v1/search")
-    def search(body: SearchBody) -> dict[str, list[SearchResult]]:
-        return {"results": _call(store.search, body.query, body.files, body.repo, body.limit)}
+    def search(body: SearchBody, member: Member = Depends(signed_in)) -> dict[str, list[SearchResult]]:
+        return {"results": _call(store.search, member, body.query, body.files, body.repo, body.limit)}
 
     @app.get("/v1/handoffs/{handoff_id}")
-    def get(handoff_id: str) -> HandoffRecord:
-        return _call(store.get, handoff_id)
+    def get(handoff_id: str, member: Member = Depends(signed_in)) -> HandoffRecord:
+        return _call(store.get, member, handoff_id)
 
     @app.post("/v1/handoffs/{handoff_id}/evidence")
-    def evidence(handoff_id: str, body: EvidenceBody) -> dict[str, list[Event]]:
-        return {"events": _call(store.evidence, handoff_id, body.event_ids)}
+    def evidence(handoff_id: str, body: EvidenceBody, member: Member = Depends(signed_in)) -> dict[str, list[Event]]:
+        return {"events": _call(store.evidence, member, handoff_id, body.event_ids)}
 
-    app.mount("/mcp", mcp_app)
+    app.mount("/mcp", mcp_with_auth)
     return app
 
 
@@ -124,6 +155,16 @@ def main() -> None:
     store = HandoffStore(dsn, OpenAIEmbedder(os.environ.get("OPENAI_API_KEY", "")))
     store.init_schema()
     uvicorn.run(create_app(store), host=os.environ.get("RELAY_LISTEN", "0.0.0.0"), port=PORT)
+
+
+_NOT_SIGNED_IN = "a member token is required: send it as 'Authorization: Bearer <token>'"
+
+
+def _member_for(store: HandoffStore, authorization: str | None) -> Member | None:
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        return None
+    return store.authenticate(token.strip())
 
 
 def _call(method, *args):

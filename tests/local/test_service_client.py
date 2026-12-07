@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from relay.common.events import Event
 from relay.local.service_client import ServiceClient, ServiceError
 from relay.service.app import create_app
-from tests.fakes import HANDOFF_ID, MemoryStore, make_record
+from tests.fakes import ANA_TOKEN, BO_TOKEN, HANDOFF_ID, MemoryStore, make_record
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
 EVENTS = [Event(id=f"e000{n}", kind="tool_result", timestamp=NOW, text=f"out {n}") for n in (1, 2)]
@@ -22,7 +22,7 @@ def store() -> MemoryStore:
 def client(store: MemoryStore):
     """The client talking to the real service app, so a mismatch with its endpoints fails here."""
     with TestClient(create_app(store), base_url="http://localhost:8787") as http:
-        yield ServiceClient("http://localhost:8787", http=http)
+        yield ServiceClient("http://localhost:8787", token=ANA_TOKEN, http=http)
 
 
 def stub(handler) -> ServiceClient:
@@ -38,7 +38,7 @@ def test_publish_posts_record_and_returns_id(client: ServiceClient, store: Memor
 def test_search_parses_results(client: ServiceClient, store: MemoryStore):
     [result] = client.search("retry", ["src/a.py"], "github.com/o/n", 5)
     assert result.id == HANDOFF_ID and result.score == 0.9
-    assert store.search_calls == [("retry", ["src/a.py"], "github.com/o/n", 5)]
+    assert store.search_calls == [("Ana", "retry", ["src/a.py"], "github.com/o/n", 5)]
 
 
 def test_get_handoff_parses_record(client: ServiceClient):
@@ -89,3 +89,30 @@ def test_requests_go_under_the_base_url():
     ServiceClient("http://relay.test/", http=httpx.Client(transport=httpx.MockTransport(record))).search(
         None, None, None, 10)
     assert seen == ["POST http://relay.test/v1/search"]
+
+
+def test_client_sends_the_bearer_token():
+    seen: list[str | None] = []
+
+    def record(request: httpx.Request):
+        seen.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={"results": []})
+
+    transport = httpx.MockTransport(record)
+    ServiceClient("http://relay.test", token=ANA_TOKEN, http=httpx.Client(transport=transport)).search(None, None, None, 10)
+    ServiceClient("http://relay.test", http=httpx.Client(transport=transport)).search(None, None, None, 10)
+    assert seen == [f"Bearer {ANA_TOKEN}", None]
+
+
+def test_missing_or_wrong_token_is_a_readable_error(store: MemoryStore):
+    with TestClient(create_app(store), base_url="http://localhost:8787") as http:
+        for token in (None, "relay_" + "zz" * 21):
+            with pytest.raises(ServiceError, match="not signed in to the team's service: set RELAY_TOKEN to your member token"):
+                ServiceClient("http://localhost:8787", token=token, http=http).search("q", None, None, 10)
+
+
+def test_another_teams_handoff_reads_as_not_found(client: ServiceClient, store: MemoryStore):
+    client.publish(make_record(), EVENTS)
+    with TestClient(create_app(store), base_url="http://localhost:8787") as http:
+        with pytest.raises(ServiceError, match="not found"):
+            ServiceClient("http://localhost:8787", token=BO_TOKEN, http=http).get_handoff(HANDOFF_ID)

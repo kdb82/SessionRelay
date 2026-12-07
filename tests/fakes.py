@@ -8,7 +8,7 @@ from relay.common.events import Event, estimate_tokens
 from relay.common.models import Handoff, HandoffRecord, RepoInfo, SearchResult, SourceInfo
 from relay.local.distill.base import DistillRequest, DistillResult, Usage
 from relay.local.jev import Question
-from relay.service.store import NotFound, NotOwner
+from relay.service.store import Member, NotFound, NotOwner
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -98,39 +98,56 @@ def make_record(owner: str = "relay-a") -> HandoffRecord:
     )
 
 
+ANA = Member(id="m-ana", team_id="t-alpha", team="alpha", name="Ana")
+BO = Member(id="m-bo", team_id="t-beta", team="beta", name="Bo")
+ANA_TOKEN = "relay_" + "a1" * 21
+BO_TOKEN = "relay_" + "b2" * 21
+
+
 class MemoryStore:
-    """Stands in for HandoffStore: same methods, kept in a dict. Holds one handoff at a time."""
+    """Stands in for HandoffStore: same methods, kept in a dict. Holds one handoff at a time,
+    which belongs to the team of the member who published it. Knows two members, Ana and Bo."""
 
     def __init__(self):
         self.records: dict[str, HandoffRecord] = {}
         self.events: dict[str, list[Event]] = {}
         self.search_calls: list[tuple] = []
+        self.tokens: dict[str, Member] = {ANA_TOKEN: ANA, BO_TOKEN: BO}
+        self.team_id: str | None = None
 
-    def publish(self, record, evidence):
-        for handoff_id, existing in self.records.items():
-            if existing.source.session_id == record.source.session_id:
+    def authenticate(self, token):
+        return self.tokens.get(token)
+
+    def _mine(self, member):
+        return self.team_id == member.team_id
+
+    def publish(self, member, record, evidence):
+        for existing in self.records.values():
+            if self._mine(member) and existing.source.session_id == record.source.session_id:
                 if existing.owner_relay_id != record.owner_relay_id:
                     raise NotOwner("other relay")
-        self.records[HANDOFF_ID], self.events[HANDOFF_ID] = record, evidence
+        self.records[HANDOFF_ID], self.events[HANDOFF_ID], self.team_id = record, evidence, member.team_id
         return HANDOFF_ID
 
-    def unpublish(self, tool, session_id, owner_relay_id):
-        record = self.records.get(HANDOFF_ID)
+    def unpublish(self, member, tool, session_id, owner_relay_id):
+        record = self.records.get(HANDOFF_ID) if self._mine(member) else None
         if record is None:
             raise NotFound("none")
         if record.owner_relay_id != owner_relay_id:
             raise NotOwner("other relay")
         del self.records[HANDOFF_ID]
 
-    def search(self, query, files, repo, limit=10):
-        self.search_calls.append((query, files, repo, limit))
+    def search(self, member, query, files, repo, limit=10):
+        self.search_calls.append((member.name, query, files, repo, limit))
         return [SearchResult(id=HANDOFF_ID, title="Add retry", goal="g", status="done", summary_line="s",
                              author="Ana", date=NOW, score=0.9)]
 
-    def get(self, handoff_id):
-        if handoff_id not in self.records:
+    def get(self, member, handoff_id):
+        if handoff_id not in self.records or not self._mine(member):
             raise NotFound(handoff_id)
         return self.records[handoff_id]
 
-    def evidence(self, handoff_id, event_ids):
+    def evidence(self, member, handoff_id, event_ids):
+        if not self._mine(member):
+            raise NotFound(handoff_id)
         return [e for e in self.events.get(handoff_id, []) if e.id in event_ids]

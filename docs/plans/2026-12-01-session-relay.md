@@ -1043,3 +1043,125 @@ Changes from the tasks above, made while building:
 - Claude Code adapter: compaction summaries, task notifications, slash commands and their output, and interruptions are no longer user messages. It goes by line metadata (`isCompactSummary`, `origin.kind`, `rowSource`), and by the tool's own tags for older transcripts.
 - Codex adapter: unlabeled `# AGENTS.md instructions` items are skipped; IDE and file context blocks keep only the text under `## My request...:`. Subagent sessions (`session_meta.source.subagent`, the approval reviewer) are left out of `find`. Compressed `.jsonl.zst` rollouts are read, through the `zstandard` package.
 - The golden fixtures were regenerated with these rules and their `expected.json` event IDs re-mapped.
+
+---
+
+## Phase 7: Teams and hosting (added 2026-12-06)
+
+The spec leaves multi-machine sharing and authentication for later (§2, §12). This phase adds them: each team's handoffs are visible only to that team's members, and the shared service runs on one small hosted server.
+
+### Decisions this phase adds
+
+- **D12. Member tokens.** A member authenticates with a personal token, `relay_` followed by 32 random URL-safe bytes. The service stores only its SHA-256 hash. The token travels as `Authorization: Bearer <token>` and is read on the member's machine only from the `RELAY_TOKEN` environment variable, never from a config file.
+- **D13. Teams.** A member belongs to exactly one team. Every handoff carries its publisher's `team_id` and `member_id`. Search, fetch and evidence return only the caller's team's handoffs; a handoff from another team is reported as not found, never as forbidden.
+- **D14. Ownership.** One row per `(team_id, tool, session_id)`. Replacing or removing a handoff still requires the same relay ID (D1), and now also the same team.
+- **D15. Administration is local to the server.** `relay-admin` talks to the database directly and is run on the server (`docker compose exec service relay-admin ...`). There is no admin HTTP endpoint and no admin role: whoever can log in to the server manages members. Removing a member deletes their token at once; their handoffs stay with the team.
+- **D16. Authentication is always on.** Every `/v1` endpoint and the `/mcp` endpoint require a valid token. `GET /healthz` is the only open route. Local development creates a member with `relay-admin` like any other install.
+- **D17. Hosting.** One Amazon Lightsail instance (`micro_3_0`: 1 GB, $7 a month, us-east-1) runs Postgres with pgvector, the service and Caddy in Docker Compose. Caddy gets and renews the HTTPS certificate. Postgres is not exposed outside the instance. A static IP and a Route 53 record give it a fixed name. Infrastructure is a CloudFormation template, deployed with a dedicated admin user, not the account's root user.
+
+### File map additions
+
+| File | Purpose |
+|---|---|
+| `src/relay/service/schema.sql` | adds `teams`, `members`; `team_id` and `member_id` on `handoffs` |
+| `src/relay/service/store.py` | team-scoped reads and writes; member and token SQL |
+| `src/relay/service/app.py` | bearer-token check on `/v1` and `/mcp`; `/healthz` |
+| `src/relay/service/admin.py` | the `relay-admin` command |
+| `src/relay/local/service_client.py` | sends the token; readable 401 error |
+| `deploy/lightsail.yaml`, `deploy/docker-compose.prod.yml`, `deploy/Caddyfile`, `deploy/bootstrap.sh` | the hosted setup |
+
+### Task 20: Teams, members and tokens in the store
+
+**Files:** modify `schema.sql`, `store.py`, `tests/service/test_store.py`, `tests/fakes.py`.
+
+**Produces:**
+
+```python
+class Member(BaseModel):
+    id: str
+    team_id: str
+    team: str        # team name
+    name: str
+
+class HandoffStore:
+    # members and tokens
+    def create_team(self, name: str) -> str                              # team ID; NameTaken if it exists
+    def add_member(self, team: str, name: str) -> tuple[Member, str]     # the token is returned once, never stored
+    def remove_member(self, team: str, name: str) -> None                # NotFound if absent
+    def rotate_token(self, team: str, name: str) -> str
+    def list_members(self, team: str | None = None) -> list[Member]
+    def authenticate(self, token: str) -> Member | None
+
+    # every existing method gains the caller as its first argument
+    def publish(self, member: Member, record, evidence) -> str
+    def unpublish(self, member: Member, tool, session_id, owner_relay_id) -> None
+    def search(self, member: Member, query, files, repo, limit=10) -> list[SearchResult]
+    def get(self, member: Member, handoff_id) -> HandoffRecord
+    def evidence(self, member: Member, handoff_id, event_ids) -> list[Event]
+```
+
+- Token comparison uses the stored hash, so a database leak does not leak tokens. `authenticate` returns `None` for a malformed or unknown token.
+- Existing databases: `init_schema` adds the new columns with `ADD COLUMN IF NOT EXISTS`. Handoffs published before this phase have no team and are not returned to anyone.
+
+- [ ] **Step 1:** Write failing `db` tests: `test_add_member_returns_a_token_that_authenticates`; `test_token_is_stored_only_as_a_hash`; `test_removed_member_no_longer_authenticates`; `test_rotate_token_invalidates_the_old_one`; `test_search_get_and_evidence_see_only_the_callers_team`; `test_other_teams_handoff_is_not_found`; `test_same_session_id_in_two_teams_are_separate_handoffs`; `test_republish_by_another_team_does_not_replace`; `test_handoffs_without_a_team_are_invisible`.
+- [ ] **Step 2:** Update the existing store tests to pass a member. Run. Expected: FAIL.
+- [ ] **Step 3:** Implement. Update `MemoryStore` in `tests/fakes.py` to the same interface.
+- [ ] **Step 4:** Run `uv run pytest -m db -v` and the offline suite. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: teams, members and tokens in the store`.
+
+### Task 21: Authentication in the service and the local relay
+
+**Files:** modify `app.py`, `service_client.py`, `capture.py`, `server.py`, their tests, `README.md`.
+
+- `app.py`: one dependency reads the bearer token, calls `store.authenticate`, and passes the `Member` to the store. No or bad token gives `401` with `WWW-Authenticate: Bearer`. The MCP app at `/mcp` gets the same check; its three tools read the member for the current request. `GET /healthz` returns `{"ok": true}` without a token.
+- `ServiceClient(base_url, timeout=30.0, *, token: str | None = None, http=None)` sends the header. A `401` becomes `ServiceError("not signed in to the team's service: set RELAY_TOKEN to your member token")`.
+- `capture.main` and `server.main` read `RELAY_TOKEN` from the environment. README: add `RELAY_TOKEN` to the keys section and to Codex's `env_vars`.
+
+- [ ] **Step 1:** Write failing tests: `test_requests_without_a_token_get_401`; `test_bad_token_gets_401`; `test_healthz_needs_no_token`; `test_each_endpoint_passes_the_member_to_the_store`; `test_mcp_endpoint_requires_a_token`; `test_mcp_tools_use_the_callers_team`; `test_client_sends_the_bearer_token`; `test_401_becomes_a_readable_service_error`; `test_capture_main_passes_the_token_from_the_environment`.
+- [ ] **Step 2:** Run. Expected: FAIL. **Step 3:** Implement. **Step 4:** Run all suites. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: bearer-token authentication`.
+
+### Task 22: The `relay-admin` command
+
+**Files:** create `src/relay/service/admin.py`, `tests/service/test_admin.py`; modify `pyproject.toml` (entry point `relay-admin`), `README.md`.
+
+```
+relay-admin create-team <team>
+relay-admin add-member <team> <name>       # prints the token once
+relay-admin remove-member <team> <name>
+relay-admin rotate-token <team> <name>     # prints the new token once
+relay-admin list-members [<team>]
+```
+
+- Reads `DATABASE_URL`. Needs no embedder, so it works without `OPENAI_API_KEY`.
+- A token is printed only by `add-member` and `rotate-token`, with a line saying it will not be shown again.
+
+- [ ] **Step 1:** Write failing tests against a stub store: one per command, plus `test_unknown_team_is_a_readable_error` and `test_list_members_never_prints_tokens`.
+- [ ] **Step 2:** Run. Expected: FAIL. **Step 3:** Implement. **Step 4:** Run. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: relay-admin for teams and members`.
+
+### Task 23: Hosting on Lightsail
+
+**Files:** create `deploy/lightsail.yaml`, `deploy/docker-compose.prod.yml`, `deploy/Caddyfile`, `deploy/bootstrap.sh`; modify `README.md`.
+
+- `lightsail.yaml` (CloudFormation): `AWS::Lightsail::Instance` (bundle `micro_3_0`, Ubuntu, firewall open on 22, 80 and 443 only, user data runs `bootstrap.sh`), `AWS::Lightsail::StaticIp` attached to it, and an `AWS::Route53::RecordSet` pointing the chosen name at the static IP. Parameters: domain name, hosted zone ID, Git ref to deploy.
+- `bootstrap.sh`: installs Docker, clones the repository at the given ref into `/opt/relay`, generates a random Postgres password into a root-only `/opt/relay/.env`, and starts Compose.
+- `docker-compose.prod.yml`: `db` (no published port, named volume), `service` (`RELAY_SERVICE_HOST` set to the domain so the MCP host check accepts it), `caddy` (ports 80 and 443, certificate volume).
+- **The OpenAI key** is typed by the user on the server into `/opt/relay/.env`; it never passes through an agent. Before this step, load the `aws-secrets-manager` skill and follow it where it applies.
+- **Backups:** a nightly `pg_dump` kept for 7 days on the instance, plus Lightsail automatic snapshots.
+
+- [ ] **Step 1:** Check the live docs for the three CloudFormation resources and the current Ubuntu blueprint ID. Validate the template with `ValidateTemplate`.
+- [ ] **Step 2:** Test the production Compose file locally with a self-signed Caddy config: `/healthz` answers, a request without a token gets 401, Postgres is not reachable from outside.
+- [ ] **Step 3:** State the monthly cost and get the user's go-ahead. Create an admin IAM user for deploys. Deploy the stack.
+- [ ] **Step 4:** On the server: set the OpenAI key, `relay-admin create-team`, `relay-admin add-member`.
+- [ ] **Step 5:** From a laptop: set `RELAY_SERVICE_URL` and `RELAY_TOKEN`, capture a session, and search for it from a second member's token. Confirm a third token from another team cannot see it.
+- [ ] **Step 6:** README: hosted setup, adding and removing teammates, what a teammate puts in their environment, backups and teardown.
+- [ ] **Step 7:** Commit: `feat: hosted deployment on Lightsail`.
+
+### Review focus for Phase 7
+
+1. A token for team A used against team B's handoff ID must give "not found" on every route, including `/mcp` and evidence.
+2. A removed member's token stops working on the next request.
+3. Tokens never appear in logs, error messages, `list-members` output or the database.
+4. The server answers only on 443 (and 80 for the redirect); Postgres is not reachable from the internet.
+5. An agent on a teammate's machine with no `RELAY_TOKEN` gets one clear line telling it what to set.

@@ -44,6 +44,8 @@ which relay-hook
 
 Captures need `TYPESAFE_API_KEY`, plus `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` for the distiller (OpenAI by default; set `distiller_provider = "anthropic"` in `~/.relay/config.toml` to switch). Keys are read only from the environment, never from a config file.
 
+To reach the shared service you also need `RELAY_TOKEN`, your personal member token. Whoever runs the service gives it to you (see "Teams and members" below). It is read only from the environment, like the other keys.
+
 - **Claude Code:** export them in the shell that starts Claude Code. The MCP server and hooks inherit that environment.
 - **Codex:** MCP servers get a filtered environment, so the server must be told which variables to pass through. Step 5 does this with `env_vars`, which names the variables without storing their values.
 
@@ -75,7 +77,7 @@ Add the server to `~/.codex/config.toml`. `codex mcp add relay -- relay-mcp --to
 [mcp_servers.relay]
 command = "relay-mcp"
 args = ["--tool", "codex"]
-env_vars = ["TYPESAFE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+env_vars = ["TYPESAFE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "RELAY_TOKEN"]
 ```
 
 Add the hooks to `~/.codex/hooks.json`:
@@ -99,6 +101,30 @@ Codex skips hooks until you trust them. In the CLI, run `/hooks` and trust the t
 - **Automatic captures:** ask the agent to switch to auto mode. It then captures when the session ends or is compacted.
 
 Each capture writes a log to `~/.relay/logs/<capture_id>.log`, and each hook error goes to `~/.relay/logs/hook.log`.
+
+## Teams and members
+
+Every request to the shared service needs a member's token, and a member sees only their own team's handoffs. A handoff from another team looks like it doesn't exist. The service stores only a hash of each token.
+
+Members are managed with `relay-admin`, on the machine that runs the service. There is no admin page or endpoint: whoever can log in to that machine manages the members.
+
+```bash
+docker compose exec service relay-admin create-team my-team
+```
+
+```bash
+docker compose exec service relay-admin add-member my-team ana
+```
+
+`add-member` prints the member's token once. Send it to them privately; they put it in their environment as `RELAY_TOKEN`.
+
+| Command | What it does |
+|---|---|
+| `relay-admin create-team <team>` | Creates a team |
+| `relay-admin add-member <team> <name>` | Adds a member and prints their token once |
+| `relay-admin remove-member <team> <name>` | Their token stops working at once; their handoffs stay with the team |
+| `relay-admin rotate-token <team> <name>` | Replaces a member's token, for example if it leaked |
+| `relay-admin list-members [<team>]` | Lists members; never shows tokens |
 
 ## Development
 

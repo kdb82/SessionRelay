@@ -23,6 +23,7 @@ dependencies = [
 relay-service = "relay.service.app:main"
 relay-mcp = "relay.local.server:main"
 relay-hook = "relay.local.hook:main"
+relay-admin = "relay.service.admin:run"
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]

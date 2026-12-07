@@ -121,7 +121,7 @@ def main() -> None:
     except Exception as error:
         store.finish_capture(capture_id, "failed", reason=_describe(error))
         return
-    run_capture(capture_id, store, judge=judge, distiller=distiller, client=ServiceClient(config.service_url))
+    run_capture(capture_id, store, judge=judge, distiller=distiller, client=ServiceClient(config.service_url, token=os.environ.get("RELAY_TOKEN")))
 
 
 def _describe(error: Exception) -> str:

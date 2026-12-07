@@ -193,3 +193,17 @@ def test_publish_local_refuses_while_a_newer_capture_runs(store: SessionStore, s
 def test_publish_local_retries_a_capture_whose_publish_failed(store: SessionStore, session: Session):
     run(store, session, client=StubClient(ServiceError("service down")))
     assert publish_local(store, StubClient(), SID) == HANDOFF_ID
+
+
+def test_main_passes_the_member_token_to_the_client(store: SessionStore, session: Session, monkeypatch: pytest.MonkeyPatch):
+    built: dict = {}
+    token = "relay_" + "c3" * 21
+    monkeypatch.setenv("RELAY_HOME", str(store.home))
+    monkeypatch.setenv("RELAY_TOKEN", token)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-" + "k" * 8)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-" + "a1B2" * 12)
+    monkeypatch.setattr(sys, "argv", ["capture", "some-capture"])
+    monkeypatch.setattr(capture, "ServiceClient", lambda url, **kwargs: built.update(url=url, **kwargs) or "client")
+    monkeypatch.setattr(capture, "run_capture", lambda capture_id, store, **deps: built.update(client=deps["client"]))
+    capture.main()
+    assert (built["token"], built["client"]) == (token, "client")

@@ -1,14 +1,19 @@
 """All SQL in Session Relay. Stores, replaces, removes, searches and fetches handoffs.
 
-Rules (spec §7, §9; plan D4, D9):
-  - one row per (tool, session_id); publishing again replaces it and keeps its id,
+Rules (spec §7, §9; plan D4, D9, D12 to D14):
+  - every call is made by a member, and sees and changes only that member's team's handoffs;
+    another team's handoff is "not found", never "forbidden"
+  - one row per (team, tool, session_id); publishing again replaces it and keeps its id,
     unless the stored capture is newer
   - only the relay that first published a row may replace or remove it
+  - a member signs in with a token; only the token's SHA-256 hash is stored
   - each handoff gets one embedding, built from its title, goal, summary and claims;
     searches embed the query with the same embedder
 """
 
+import hashlib
 import re
+import secrets
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -20,6 +25,7 @@ import psycopg
 from pgvector.psycopg import register_vector
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from pydantic import BaseModel
 
 from relay.common.events import Event
 from relay.common.models import HandoffRecord, SearchResult
@@ -36,6 +42,21 @@ class NotOwner(Exception):
     pass
 
 
+class NameTaken(Exception):
+    pass
+
+
+class Member(BaseModel):
+    id: str
+    team_id: str
+    team: str  # the team's name
+    name: str
+
+
+TOKEN_PREFIX = "relay_"
+_MEMBER_COLUMNS = "m.id::text AS id, m.team_id::text AS team_id, t.name AS team, m.name AS name"
+
+
 class HandoffStore:
     def __init__(self, dsn: str, embedder: Embedder):
         self.dsn = dsn
@@ -46,7 +67,7 @@ class HandoffStore:
         with psycopg.connect(self.dsn, autocommit=True) as db:
             db.execute(sql.replace("{dimensions}", str(self.embedder.dimensions)))
 
-    def publish(self, record: HandoffRecord, evidence: list[Event]) -> str:
+    def publish(self, member: Member, record: HandoffRecord, evidence: list[Event]) -> str:
         """Save a handoff and return its id. Raises NotOwner if another relay owns this session.
 
         Captures of one session can finish out of order, so a record replaces the stored one
@@ -64,18 +85,18 @@ class HandoffStore:
             while True:
                 inserted = db.execute(
                     """INSERT INTO handoffs (owner_relay_id, capture_version, repo_remote, author, captured_at,
-                           record, embedding, id, tool, session_id)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                       ON CONFLICT (tool, session_id) DO NOTHING RETURNING id""",
-                    (*values, str(uuid.uuid4()), source.tool, source.session_id),
+                           record, embedding, id, tool, session_id, team_id, member_id)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (team_id, tool, session_id) DO NOTHING RETURNING id""",
+                    (*values, str(uuid.uuid4()), source.tool, source.session_id, member.team_id, member.id),
                 ).fetchone()
                 if inserted:
                     handoff_id = str(inserted["id"])
                     break
                 existing = db.execute(
                     """SELECT id, owner_relay_id, capture_version FROM handoffs
-                       WHERE tool = %s AND session_id = %s FOR UPDATE""",
-                    (source.tool, source.session_id),
+                       WHERE team_id = %s AND tool = %s AND session_id = %s FOR UPDATE""",
+                    (member.team_id, source.tool, source.session_id),
                 ).fetchone()
                 if existing is None:
                     continue  # removed between the two statements; insert again
@@ -86,8 +107,8 @@ class HandoffStore:
                     return handoff_id  # a newer capture is already published
                 db.execute(
                     """UPDATE handoffs SET owner_relay_id = %s, capture_version = %s, repo_remote = %s,
-                           author = %s, captured_at = %s, record = %s, embedding = %s WHERE id = %s""",
-                    (*values, handoff_id),
+                           author = %s, captured_at = %s, record = %s, embedding = %s, member_id = %s WHERE id = %s""",
+                    (*values, member.id, handoff_id),
                 )
                 db.execute("DELETE FROM handoff_files WHERE handoff_id = %s", (handoff_id,))
                 db.execute("DELETE FROM evidence_events WHERE handoff_id = %s", (handoff_id,))
@@ -105,29 +126,29 @@ class HandoffStore:
                 )
         return handoff_id
 
-    def unpublish(self, tool: str, session_id: str, owner_relay_id: str) -> None:
+    def unpublish(self, member: Member, tool: str, session_id: str, owner_relay_id: str) -> None:
         with self._connect() as db:
             row = db.execute(
-                "SELECT owner_relay_id FROM handoffs WHERE tool = %s AND session_id = %s FOR UPDATE",
-                (tool, session_id),
+                "SELECT id, owner_relay_id FROM handoffs WHERE team_id = %s AND tool = %s AND session_id = %s FOR UPDATE",
+                (member.team_id, tool, session_id),
             ).fetchone()
             if row is None:
                 raise NotFound(f"no handoff for {tool} session {session_id}")
             if row["owner_relay_id"] != owner_relay_id:
                 raise NotOwner(f"{tool} session {session_id} belongs to another relay")
-            db.execute("DELETE FROM handoffs WHERE tool = %s AND session_id = %s", (tool, session_id))
+            db.execute("DELETE FROM handoffs WHERE id = %s", (row["id"],))
 
     def search(
-        self, query: str | None, files: list[str] | None, repo: str | None, limit: int = 10
+        self, member: Member, query: str | None, files: list[str] | None, repo: str | None, limit: int = 10
     ) -> list[SearchResult]:
-        conditions, params = [], []
+        conditions, params = ["team_id = %s"], [member.team_id]
         if files:
             conditions.append("id IN (SELECT handoff_id FROM handoff_files WHERE path = ANY(%s))")
             params.append(list(files))
         if repo:
             conditions.append("repo_remote = %s")
             params.append(repo)
-        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        where = "WHERE " + " AND ".join(conditions)
         limit = max(1, min(limit, 100))
 
         if query and query.strip():
@@ -144,22 +165,97 @@ class HandoffStore:
             rows = db.execute(sql, params).fetchall()
         return [_search_result(row) for row in rows]
 
-    def get(self, handoff_id: str) -> HandoffRecord:
+    def get(self, member: Member, handoff_id: str) -> HandoffRecord:
         with self._connect() as db:
-            row = db.execute("SELECT record FROM handoffs WHERE id = %s", (_uuid(handoff_id),)).fetchone()
+            row = db.execute(
+                "SELECT record FROM handoffs WHERE id = %s AND team_id = %s", (_uuid(handoff_id), member.team_id)
+            ).fetchone()
         if row is None:
             raise NotFound(f"no handoff {handoff_id}")
         return HandoffRecord.model_validate(row["record"])
 
-    def evidence(self, handoff_id: str, event_ids: list[str]) -> list[Event]:
+    def evidence(self, member: Member, handoff_id: str, event_ids: list[str]) -> list[Event]:
         with self._connect() as db:
-            if db.execute("SELECT 1 FROM handoffs WHERE id = %s", (_uuid(handoff_id),)).fetchone() is None:
+            if db.execute(
+                "SELECT 1 FROM handoffs WHERE id = %s AND team_id = %s", (_uuid(handoff_id), member.team_id)
+            ).fetchone() is None:
                 raise NotFound(f"no handoff {handoff_id}")
             rows = db.execute(
                 "SELECT event FROM evidence_events WHERE handoff_id = %s AND event_id = ANY(%s) ORDER BY event_id",
                 (_uuid(handoff_id), list(event_ids)),
             ).fetchall()
         return [Event.model_validate(row["event"]) for row in rows]
+
+    # --- teams, members and tokens ---------------------------------------------------
+
+    def create_team(self, name: str) -> str:
+        team_id = str(uuid.uuid4())
+        with self._connect() as db:
+            made = db.execute(
+                "INSERT INTO teams (id, name) VALUES (%s, %s) ON CONFLICT (name) DO NOTHING RETURNING id", (team_id, name)
+            ).fetchone()
+        if made is None:
+            raise NameTaken(f"team {name} already exists")
+        return team_id
+
+    def add_member(self, team: str, name: str) -> tuple[Member, str]:
+        """Add a member and return them with their token. The token is shown here once and never stored."""
+        token = _new_token()
+        with self._connect() as db:
+            team_id = self._team_id(db, team)
+            made = db.execute(
+                """INSERT INTO members (id, team_id, name, token_hash) VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (team_id, name) DO NOTHING RETURNING id""",
+                (str(uuid.uuid4()), team_id, name, _hash(token)),
+            ).fetchone()
+        if made is None:
+            raise NameTaken(f"{name} is already a member of {team}")
+        return Member(id=str(made["id"]), team_id=team_id, team=team, name=name), token
+
+    def remove_member(self, team: str, name: str) -> None:
+        """Their token stops working at once. Handoffs they published stay with the team."""
+        with self._connect() as db:
+            gone = db.execute(
+                "DELETE FROM members WHERE team_id = %s AND name = %s RETURNING id", (self._team_id(db, team), name)
+            ).fetchone()
+        if gone is None:
+            raise NotFound(f"no member {name} in team {team}")
+
+    def rotate_token(self, team: str, name: str) -> str:
+        token = _new_token()
+        with self._connect() as db:
+            changed = db.execute(
+                "UPDATE members SET token_hash = %s WHERE team_id = %s AND name = %s RETURNING id",
+                (_hash(token), self._team_id(db, team), name),
+            ).fetchone()
+        if changed is None:
+            raise NotFound(f"no member {name} in team {team}")
+        return token
+
+    def list_members(self, team: str | None = None) -> list[Member]:
+        with self._connect() as db:
+            rows = db.execute(
+                f"""SELECT {_MEMBER_COLUMNS} FROM members m JOIN teams t ON t.id = m.team_id
+                    WHERE %s::text IS NULL OR t.name = %s ORDER BY t.name, m.name""",
+                (team, team),
+            ).fetchall()
+        return [Member(**row) for row in rows]
+
+    def authenticate(self, token: str) -> Member | None:
+        if not token.startswith(TOKEN_PREFIX) or len(token) <= len(TOKEN_PREFIX):
+            return None
+        with self._connect() as db:
+            row = db.execute(
+                f"SELECT {_MEMBER_COLUMNS} FROM members m JOIN teams t ON t.id = m.team_id WHERE m.token_hash = %s",
+                (_hash(token),),
+            ).fetchone()
+        return Member(**row) if row else None
+
+    def _team_id(self, db: psycopg.Connection, team: str) -> str:
+        row = db.execute("SELECT id::text AS id FROM teams WHERE name = %s", (team,)).fetchone()
+        if row is None:
+            raise NotFound(f"no team {team}")
+        return row["id"]
 
     @contextmanager
     def _connect(self) -> Iterator[psycopg.Connection]:
@@ -169,6 +265,14 @@ class HandoffStore:
 
 
 # --- private -------------------------------------------------------------------
+
+def _new_token() -> str:
+    return TOKEN_PREFIX + secrets.token_urlsafe(32)
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
 
 def _uuid(value: str) -> uuid.UUID:
     try:

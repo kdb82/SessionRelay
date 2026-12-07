@@ -8,7 +8,7 @@ import pytest
 
 from relay.common.events import Event
 from relay.common.models import DeadEnd, Decision, FileTouched, Finding, HandoffRecord, RepoInfo, SourceInfo
-from relay.service.store import HandoffStore, NotFound, NotOwner
+from relay.service.store import HandoffStore, Member, NameTaken, NotFound, NotOwner
 from tests.fakes import FakeEmbedder, make_handoff
 
 pytestmark = pytest.mark.db
@@ -31,13 +31,49 @@ def test_database():
             db.execute("CREATE DATABASE relay_test")
 
 
+class Scoped:
+    """A store with one member bound, so tests read as that member's calls."""
+
+    def __init__(self, raw: HandoffStore, member: Member):
+        self.raw, self.member = raw, member
+
+    def publish(self, record, evidence):
+        return self.raw.publish(self.member, record, evidence)
+
+    def unpublish(self, tool, session_id, owner_relay_id):
+        return self.raw.unpublish(self.member, tool, session_id, owner_relay_id)
+
+    def search(self, query, files, repo, **kwargs):
+        return self.raw.search(self.member, query, files, repo, **kwargs)
+
+    def get(self, handoff_id):
+        return self.raw.get(self.member, handoff_id)
+
+    def evidence(self, handoff_id, event_ids):
+        return self.raw.evidence(self.member, handoff_id, event_ids)
+
+
 @pytest.fixture
-def store(embedder: FakeEmbedder) -> HandoffStore:
+def raw(embedder: FakeEmbedder) -> HandoffStore:
     with psycopg.connect(DSN, autocommit=True) as db:
-        db.execute("DROP TABLE IF EXISTS evidence_events, handoff_files, handoffs CASCADE")
+        db.execute("DROP TABLE IF EXISTS evidence_events, handoff_files, handoffs, members, teams CASCADE")
     store = HandoffStore(DSN, embedder)
     store.init_schema()
+    store.create_team("alpha")
+    store.create_team("beta")
     return store
+
+
+@pytest.fixture
+def store(raw: HandoffStore) -> Scoped:
+    """Team alpha's member Ana."""
+    return Scoped(raw, raw.add_member("alpha", "Ana")[0])
+
+
+@pytest.fixture
+def other(raw: HandoffStore) -> Scoped:
+    """Team beta's member Bo."""
+    return Scoped(raw, raw.add_member("beta", "Bo")[0])
 
 
 def record(session_id: str = "s1", *, owner: str = "relay-a", version: int = 1, title: str = "Add retry",
@@ -62,12 +98,12 @@ def events(*ids: str) -> list[Event]:
     return [Event(id=i, kind="tool_result", timestamp=NOW, text=f"output {i}") for i in ids]
 
 
-def test_publish_then_get_round_trips(store: HandoffStore):
+def test_publish_then_get_round_trips(store: Scoped):
     handoff_id = store.publish(record(), events("e0001"))
     assert store.get(handoff_id) == record()
 
 
-def test_republish_replaces_and_keeps_id(store: HandoffStore):
+def test_republish_replaces_and_keeps_id(store: Scoped):
     first = store.publish(record(version=1, title="Old"), events("e0001", "e0002"))
     second = store.publish(record(version=2, title="New"), events("e0003"))
     assert first == second
@@ -76,14 +112,14 @@ def test_republish_replaces_and_keeps_id(store: HandoffStore):
     assert len(store.search(None, None, None)) == 1
 
 
-def test_republish_by_other_relay_is_refused(store: HandoffStore):
+def test_republish_by_other_relay_is_refused(store: Scoped):
     handoff_id = store.publish(record(owner="relay-a", title="Mine"), [])
     with pytest.raises(NotOwner):
         store.publish(record(owner="relay-b", title="Theirs"), [])
     assert store.get(handoff_id).handoff.title == "Mine"
 
 
-def test_unpublish_removes_handoff_and_evidence(store: HandoffStore):
+def test_unpublish_removes_handoff_and_evidence(store: Scoped):
     handoff_id = store.publish(record(), events("e0001"))
     store.unpublish("codex", "s1", "relay-a")
     with pytest.raises(NotFound):
@@ -92,18 +128,18 @@ def test_unpublish_removes_handoff_and_evidence(store: HandoffStore):
         assert db.execute("SELECT count(*) FROM evidence_events").fetchone()[0] == 0
 
 
-def test_unpublish_by_other_relay_is_refused(store: HandoffStore):
+def test_unpublish_by_other_relay_is_refused(store: Scoped):
     store.publish(record(), [])
     with pytest.raises(NotOwner):
         store.unpublish("codex", "s1", "relay-b")
 
 
-def test_unpublish_unknown_is_not_found(store: HandoffStore):
+def test_unpublish_unknown_is_not_found(store: Scoped):
     with pytest.raises(NotFound):
         store.unpublish("codex", "nope", "relay-a")
 
 
-def test_search_ranks_closest_first(store: HandoffStore, embedder: FakeEmbedder):
+def test_search_ranks_closest_first(store: Scoped, embedder: FakeEmbedder):
     store.publish(record("s1", title="Alpha"), [])
     target = store.publish(record("s2", title="Beta"), [])
     store.publish(record("s3", title="Gamma"), [])
@@ -115,19 +151,19 @@ def test_search_ranks_closest_first(store: HandoffStore, embedder: FakeEmbedder)
     assert results[0].author == "Ana"
 
 
-def test_search_filters_by_file(store: HandoffStore):
+def test_search_filters_by_file(store: Scoped):
     store.publish(record("s1", files=["src/a.py"]), [])
     wanted = store.publish(record("s2", files=["src/b.py", "src/c.py"]), [])
     assert [r.id for r in store.search(None, ["src/c.py"], None)] == [wanted]
 
 
-def test_search_filters_by_repo(store: HandoffStore):
+def test_search_filters_by_repo(store: Scoped):
     store.publish(record("s1", remote="github.com/o/one"), [])
     wanted = store.publish(record("s2", remote="github.com/o/two"), [])
     assert [r.id for r in store.search("anything", None, "github.com/o/two")] == [wanted]
 
 
-def test_search_without_query_is_newest_first(store: HandoffStore):
+def test_search_without_query_is_newest_first(store: Scoped):
     old = store.publish(record("s1", minutes=0), [])
     new = store.publish(record("s2", minutes=5), [])
     results = store.search(None, None, None)
@@ -135,19 +171,19 @@ def test_search_without_query_is_newest_first(store: HandoffStore):
     assert all(r.score is None for r in results)
 
 
-def test_evidence_returns_only_requested_ids(store: HandoffStore):
+def test_evidence_returns_only_requested_ids(store: Scoped):
     handoff_id = store.publish(record(), events("e0001", "e0002", "e0003"))
     assert store.evidence(handoff_id, ["e0003", "e0001"]) == events("e0001", "e0003")
 
 
-def test_get_unknown_id_raises_not_found(store: HandoffStore):
+def test_get_unknown_id_raises_not_found(store: Scoped):
     with pytest.raises(NotFound):
         store.get("00000000-0000-0000-0000-000000000000")
     with pytest.raises(NotFound):
         store.get("not-a-uuid")
 
 
-def test_errors_name_the_session_or_handoff(store: HandoffStore):
+def test_errors_name_the_session_or_handoff(store: Scoped):
     store.publish(record(owner="relay-a"), [])
     with pytest.raises(NotOwner, match="codex session s1 belongs to another relay"):
         store.publish(record(owner="relay-b"), [])
@@ -164,7 +200,7 @@ def test_errors_name_the_session_or_handoff(store: HandoffStore):
         store.get("not-a-uuid")
 
 
-def test_search_limit_defaults_to_10_and_is_clamped_to_1_to_100(store: HandoffStore):
+def test_search_limit_defaults_to_10_and_is_clamped_to_1_to_100(store: Scoped):
     for n in range(101):
         store.publish(record(f"s{n}", minutes=n), [])
     assert len(store.search(None, None, None)) == 10
@@ -173,14 +209,14 @@ def test_search_limit_defaults_to_10_and_is_clamped_to_1_to_100(store: HandoffSt
     assert len(store.search(None, None, None, limit=500)) == 100
 
 
-def test_search_applies_file_and_repo_filters_together(store: HandoffStore):
+def test_search_applies_file_and_repo_filters_together(store: Scoped):
     store.publish(record("s1", files=["src/a.py"], remote="github.com/o/one"), [])
     store.publish(record("s2", files=["src/b.py"], remote="github.com/o/two"), [])
     wanted = store.publish(record("s3", files=["src/a.py"], remote="github.com/o/two"), [])
     assert [r.id for r in store.search("retry", ["src/a.py"], "github.com/o/two")] == [wanted]
 
 
-def test_embedding_text_joins_title_goal_summary_and_claims(store: HandoffStore, embedder: FakeEmbedder):
+def test_embedding_text_joins_title_goal_summary_and_claims(store: Scoped, embedder: FakeEmbedder):
     store.publish(record(
         title="T", summary="S.", goal="G",
         decisions=[Decision(what="D", why="w", evidence=["e0001"])],
@@ -190,25 +226,25 @@ def test_embedding_text_joins_title_goal_summary_and_claims(store: HandoffStore,
     assert embedder.texts == ["T\nG\nS.\nD\nX\nF"]
 
 
-def test_summary_line_without_sentence_end_is_first_200_chars(store: HandoffStore):
+def test_summary_line_without_sentence_end_is_first_200_chars(store: Scoped):
     store.publish(record(summary="word " * 60), [])
     assert store.search(None, None, None)[0].summary_line == ("word " * 60).strip()[:200]
 
 
-def test_older_capture_does_not_replace_a_newer_one(store: HandoffStore):
+def test_older_capture_does_not_replace_a_newer_one(store: Scoped):
     handoff_id = store.publish(record(version=2, title="Newer"), events("e0002"))
     assert store.publish(record(version=1, title="Older"), events("e0001")) == handoff_id
     assert store.get(handoff_id).handoff.title == "Newer"
     assert store.evidence(handoff_id, ["e0001", "e0002"]) == events("e0002")
 
 
-def test_same_version_republish_replaces(store: HandoffStore):
+def test_same_version_republish_replaces(store: Scoped):
     handoff_id = store.publish(record(version=1, title="First try"), [])
     store.publish(record(version=1, title="Retry"), [])
     assert store.get(handoff_id).handoff.title == "Retry"
 
 
-def test_concurrent_first_publishes_of_one_session_all_succeed(store: HandoffStore):
+def test_concurrent_first_publishes_of_one_session_all_succeed(store: Scoped):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
@@ -223,3 +259,126 @@ def test_concurrent_first_publishes_of_one_session_all_succeed(store: HandoffSto
     assert len(set(ids)) == 1
     assert store.get(ids[0]).handoff.title == "v8"
     assert len(store.search(None, None, None)) == 1
+
+
+# --- teams, members and tokens ---------------------------------------------------
+
+def test_add_member_returns_a_token_that_authenticates(raw: HandoffStore):
+    member, token = raw.add_member("alpha", "Ana")
+    assert token.startswith("relay_") and len(token) > 40
+    assert (member.team, member.name) == ("alpha", "Ana")
+    assert raw.authenticate(token) == member
+
+
+@pytest.mark.parametrize("bad", ["", "relay_", "relay_" + "x" * 43, "not-a-token", "Bearer abc"])
+def test_unknown_or_malformed_tokens_do_not_authenticate(raw: HandoffStore, bad: str):
+    raw.add_member("alpha", "Ana")
+    assert raw.authenticate(bad) is None
+
+
+def test_token_is_stored_only_as_a_hash(raw: HandoffStore):
+    _, token = raw.add_member("alpha", "Ana")
+    with psycopg.connect(DSN) as db:
+        stored = " ".join(str(v) for row in db.execute("SELECT * FROM members").fetchall() for v in row)
+    assert token not in stored and token.removeprefix("relay_") not in stored
+
+
+def test_removed_member_no_longer_authenticates(raw: HandoffStore):
+    _, token = raw.add_member("alpha", "Ana")
+    raw.remove_member("alpha", "Ana")
+    assert raw.authenticate(token) is None
+    with pytest.raises(NotFound, match="no member Ana in team alpha"):
+        raw.remove_member("alpha", "Ana")
+
+
+def test_removing_a_member_keeps_their_handoffs(raw: HandoffStore, store: Scoped):
+    handoff_id = store.publish(record(), [])
+    teammate = Scoped(raw, raw.add_member("alpha", "Cy")[0])
+    raw.remove_member("alpha", "Ana")
+    assert teammate.get(handoff_id) == record()
+
+
+def test_rotate_token_invalidates_the_old_one(raw: HandoffStore):
+    member, old = raw.add_member("alpha", "Ana")
+    new = raw.rotate_token("alpha", "Ana")
+    assert new != old and raw.authenticate(old) is None
+    assert raw.authenticate(new) == member
+
+
+def test_names_are_unique_within_a_team(raw: HandoffStore):
+    raw.add_member("alpha", "Ana")
+    raw.add_member("beta", "Ana")
+    with pytest.raises(NameTaken, match="Ana is already a member of alpha"):
+        raw.add_member("alpha", "Ana")
+    with pytest.raises(NameTaken, match="team alpha already exists"):
+        raw.create_team("alpha")
+    with pytest.raises(NotFound, match="no team gamma"):
+        raw.add_member("gamma", "Ana")
+
+
+def test_list_members(raw: HandoffStore):
+    raw.add_member("alpha", "Ana"); raw.add_member("alpha", "Cy"); raw.add_member("beta", "Bo")
+    assert [(m.team, m.name) for m in raw.list_members()] == [("alpha", "Ana"), ("alpha", "Cy"), ("beta", "Bo")]
+    assert [m.name for m in raw.list_members("beta")] == ["Bo"]
+
+
+def test_search_get_and_evidence_see_only_the_callers_team(store: Scoped, other: Scoped):
+    mine = store.publish(record("s1", title="Alpha work"), events("e0001"))
+    theirs = other.publish(record("s2", title="Beta work"), events("e0001"))
+    assert [r.id for r in store.search(None, None, None)] == [mine]
+    assert [r.id for r in other.search("Alpha work", None, None)] == [theirs]
+    assert store.get(mine).handoff.title == "Alpha work"
+    assert other.evidence(theirs, ["e0001"]) == events("e0001")
+
+
+def test_other_teams_handoff_is_not_found(store: Scoped, other: Scoped):
+    mine = store.publish(record(), events("e0001"))
+    with pytest.raises(NotFound):
+        other.get(mine)
+    with pytest.raises(NotFound):
+        other.evidence(mine, ["e0001"])
+    with pytest.raises(NotFound):
+        other.unpublish("codex", "s1", "relay-a")
+    assert store.get(mine) == record()
+
+
+def test_same_session_id_in_two_teams_are_separate_handoffs(store: Scoped, other: Scoped):
+    mine = store.publish(record("s1", owner="relay-a", title="Alpha"), [])
+    theirs = other.publish(record("s1", owner="relay-b", title="Beta"), [])
+    assert mine != theirs
+    assert (store.get(mine).handoff.title, other.get(theirs).handoff.title) == ("Alpha", "Beta")
+
+
+def test_teammates_share_handoffs_but_not_ownership(raw: HandoffStore, store: Scoped):
+    teammate = Scoped(raw, raw.add_member("alpha", "Cy")[0])
+    handoff_id = store.publish(record(owner="relay-a"), [])
+    assert teammate.get(handoff_id) == record()
+    with pytest.raises(NotOwner):
+        teammate.publish(record(owner="relay-c", title="Theirs"), [])
+
+
+def test_handoffs_without_a_team_are_invisible(raw: HandoffStore, store: Scoped):
+    handoff_id = store.publish(record(), [])
+    with psycopg.connect(DSN, autocommit=True) as db:
+        db.execute("UPDATE handoffs SET team_id = NULL")  # as left by a pre-teams database
+    assert store.search(None, None, None) == []
+    with pytest.raises(NotFound):
+        store.get(handoff_id)
+
+
+def test_init_schema_upgrades_a_pre_teams_database(embedder: FakeEmbedder):
+    with psycopg.connect(DSN, autocommit=True) as db:
+        db.execute("DROP TABLE IF EXISTS evidence_events, handoff_files, handoffs, members, teams CASCADE")
+        db.execute("""CREATE TABLE handoffs (id uuid PRIMARY KEY, tool text NOT NULL, session_id text NOT NULL,
+                      owner_relay_id text NOT NULL, capture_version integer NOT NULL, repo_remote text, author text,
+                      captured_at timestamptz NOT NULL, record jsonb NOT NULL, embedding vector(8) NOT NULL,
+                      UNIQUE (tool, session_id))""")
+    upgraded = HandoffStore(DSN, embedder)
+    upgraded.init_schema()
+    upgraded.init_schema()  # running it twice is safe
+    upgraded.create_team("alpha")
+    a, b = (Scoped(upgraded, upgraded.add_member("alpha", n)[0]) for n in ("Ana", "Cy"))
+    upgraded.create_team("beta")
+    c = Scoped(upgraded, upgraded.add_member("beta", "Bo")[0])
+    assert a.publish(record("s1"), []) != c.publish(record("s1", owner="relay-b"), [])
+    assert len(b.search(None, None, None)) == 1
