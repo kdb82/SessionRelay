@@ -5,8 +5,10 @@ Opt-in: uv run pytest -m live tests/live/test_golden.py -s
 
 For each fixture in tests/fixtures/golden/:
   - the pipeline must succeed, which includes a clean final scan
-  - no decision in the handoff may make the same point as a replaced decision, with
-    Judge.same_point below SUPPORT_MIN (anti-goal 2: a hard requirement)
+  - no decision in the handoff may make the same point as a replaced decision (anti-goal 2: a
+    hard requirement). A decision counts when Judge.same_point puts it at or above SUPPORT_MIN
+    against the replaced text and no lower than against what replaced it: a decision that makes
+    the new choice often names the old one, and on its own that looks like a match.
   - at least COVERAGE of the expected decisions and dead ends must be matched by a claim, with
     Judge.same_point at or above SAME_POINT_AT. The distiller words things differently on each
     run, so this is a quality bar, not all-or-nothing.
@@ -47,16 +49,33 @@ def claim_text(claim: Decision | DeadEnd) -> str:
 
 def best_match(judge: Judge, expected: str, claims: list) -> tuple[float, str | None]:
     """The claim that best makes the same point as the expected text, and how strongly."""
-    if not claims:
-        return 0.0, None
+    scored = _scored(judge, expected, claims)
+    return scored[0] if scored else (0.0, None)
 
-    def score(claim) -> float:
-        return judge.same_point(expected, claim_text(claim))
 
+def replaced_row(judge: Judge, item: dict, decisions: list[Decision]) -> dict:
+    """One row of the match table: does a decision in the handoff still make a replaced choice?"""
+    row = {"group": "replaced", "expected": item["text"], "score": 0.0, "best_claim": None,
+           "replacement_score": None, "ok": True}
+    scored = _scored(judge, item["text"], decisions)
+    if scored:
+        row["score"], row["best_claim"] = round(scored[0][0], 3), scored[0][1]
+    for old, claim in scored:
+        if old < SUPPORT_MIN:
+            break
+        new = judge.same_point(item["replaced_by"], claim)
+        row |= {"score": round(old, 3), "best_claim": claim, "replacement_score": round(new, 3), "ok": old < new}
+        if not row["ok"]:
+            break
+    return row
+
+
+def _scored(judge: Judge, expected: str, claims: list) -> list[tuple[float, str]]:
+    """(same_point score, claim text) for every claim, best first."""
+    texts = [claim_text(claim) for claim in claims]
     with ThreadPoolExecutor(8) as pool:
-        scores = list(pool.map(score, claims))
-    best = max(range(len(claims)), key=scores.__getitem__)
-    return scores[best], claim_text(claims[best])
+        scores = list(pool.map(lambda text: judge.same_point(expected, text), texts))
+    return sorted(zip(scores, texts), key=lambda pair: -pair[0])
 
 
 @pytest.mark.parametrize("name", sorted(p.name for p in GOLDEN.iterdir() if (p / "expected.json").exists()))
@@ -75,10 +94,7 @@ def test_golden(name: str):
             score, match = best_match(judge, item["text"], claims)
             table.append({"group": group, "expected": item["text"], "score": round(score, 3), "best_claim": match,
                           "ok": score >= SAME_POINT_AT})
-    for item in expected["replaced_decisions"]:
-        score, match = best_match(judge, item["text"], handoff.decisions)
-        table.append({"group": "replaced", "expected": item["text"], "score": round(score, 3), "best_claim": match,
-                      "ok": score < SUPPORT_MIN})
+    table += [replaced_row(judge, item, handoff.decisions) for item in expected["replaced_decisions"]]
 
     RESULTS.mkdir(exist_ok=True)
     (RESULTS / f"{name}.json").write_text(json.dumps(
