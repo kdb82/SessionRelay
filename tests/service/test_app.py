@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from relay.common.events import Event
-from relay.common.models import HandoffRecord, RepoInfo, SearchResult, SourceInfo
+from relay.common.models import Finding, HandoffRecord, RepoInfo, SearchResult, SourceInfo, UnverifiedClaim
 from relay.common.reference import HEADER
 from relay.service.app import PORT, build_mcp_server, create_app, main
 from relay.service.embeddings import EmbeddingError
@@ -87,6 +87,18 @@ def test_mcp_get_handoff_is_wrapped(store):
     store.publish(ANA, make_record(), [])
     result = asyncio.run(build_mcp_server(store, lambda: ANA).call_tool("get_handoff", {"id": HANDOFF_ID}))
     assert result.content[0].text.startswith(HEADER)
+
+
+def test_mcp_get_handoff_shows_unverified_by_default(store):
+    weak = UnverifiedClaim(kind="finding", claim=Finding(fact="Maybe DNS", evidence=["e0007"]), reason="support", support=0.2)
+    store.publish(ANA, make_record().model_copy(update={"unverified": [weak]}), [])
+    server = build_mcp_server(store, lambda: ANA)
+
+    def read(**arguments) -> str:
+        return asyncio.run(server.call_tool("get_handoff", {"id": HANDOFF_ID, **arguments})).content[0].text
+
+    assert "Maybe DNS" in read()
+    assert "Maybe DNS" not in read(include_unverified=False)
 
 
 def test_mcp_over_http_answers(client):

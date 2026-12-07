@@ -91,6 +91,14 @@ def test_unverified_claim_keeps_its_type():
     assert isinstance(record.unverified[2].claim, Finding)
 
 
+def test_unverified_claim_says_why_it_is_not_in_the_verified_handoff():
+    claim = Finding(fact="f", evidence=["e0001"])
+    for reason in ("citation", "support", "replaced", "outdated"):
+        assert UnverifiedClaim(kind="finding", claim=claim, reason=reason, support=None).reason == reason
+    with pytest.raises(ValidationError):
+        UnverifiedClaim(kind="finding", claim=claim, reason="other", support=None)
+
+
 def test_claim_key():
     assert claim_key("dead_end", 2) == "dead_end:2"
 

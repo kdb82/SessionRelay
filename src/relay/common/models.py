@@ -89,11 +89,13 @@ class SourceInfo(BaseModel):
 
 
 class UnverifiedClaim(BaseModel):
-    """A claim that still failed verification after one rewrite (spec §5.5, Option C)."""
+    """A claim kept out of the verified handoff, and why. `citation` and `support`: it still failed
+    verification after one rewrite (spec §5.5, Option C). `replaced` (a decision) and `outdated`
+    (a dead end or finding): its evidence supported it, but a later event overturned it (plan D33)."""
 
     kind: ClaimKind
     claim: Decision | DeadEnd | Finding
-    reason: Literal["citation", "support"]
+    reason: Literal["citation", "support", "replaced", "outdated"]
     support: float | None  # Jev's support probability, when the support check ran
 
 

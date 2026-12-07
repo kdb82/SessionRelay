@@ -222,10 +222,10 @@ def test_get_handoff_freshness_unknown_elsewhere(store, tmp_path):
     assert '"freshness":"unknown (different repo, or commit not found here)"' in text
 
 
-def test_get_handoff_hides_unverified_by_default(store, tmp_path):
+def test_get_handoff_shows_unverified_by_default(store, tmp_path):
     server = make(store, tmp_path)
-    assert "Maybe use gzip" not in call(server, "get_handoff", id=HANDOFF_ID)
-    assert "Maybe use gzip" in call(server, "get_handoff", id=HANDOFF_ID, include_unverified=True)
+    assert "Maybe use gzip" in call(server, "get_handoff", id=HANDOFF_ID)
+    assert "Maybe use gzip" not in call(server, "get_handoff", id=HANDOFF_ID, include_unverified=False)
 
 
 def test_get_evidence_is_fenced_reference(store, tmp_path):

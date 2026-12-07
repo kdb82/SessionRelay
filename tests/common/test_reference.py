@@ -1,3 +1,4 @@
+import json
 import re
 from datetime import UTC, datetime
 
@@ -5,7 +6,9 @@ import pytest
 
 from relay.common.events import Event
 from relay.common.models import (
+    DeadEnd,
     Decision,
+    Finding,
     Handoff,
     HandoffRecord,
     RepoInfo,
@@ -15,6 +18,7 @@ from relay.common.models import (
 )
 from relay.common.reference import (
     EVIDENCE_CHAR_CAP,
+    GET_HANDOFF_DESCRIPTION,
     HEADER,
     render_evidence,
     render_handoff,
@@ -76,10 +80,39 @@ def test_search_block_has_search_source():
     assert "Add retry" in out
 
 
-def test_unverified_hidden_by_default():
+def test_unverified_shown_by_default_in_their_own_list():
     record = make_record()
-    assert "Switch to gRPC" not in render_handoff("abc", record)
-    assert "Switch to gRPC" in render_handoff("abc", record, include_unverified=True)
+    shown = render_handoff("abc", record)
+    assert '"unverified":[{"verified":false,"kind":"decision","claim":{"what":"Switch to gRPC"' in shown
+    assert "Switch to gRPC" not in shown.split('"unverified":')[0]  # never among the verified claims
+    assert "Switch to gRPC" not in render_handoff("abc", record, include_unverified=False)
+
+
+def test_every_checked_claim_says_whether_it_is_verified():
+    handoff = make_record().handoff.model_copy(update={
+        "dead_ends": [DeadEnd(approach="Fixed delay", why_dropped="Too slow", evidence=["e0004"])],
+        "findings": [Finding(fact="The API returns 429", evidence=["e0005"])],
+        "constraints": ["Keep Python 3.12"],
+    })
+    content = json.loads(render_handoff("abc", make_record().model_copy(update={"handoff": handoff})).split("\n")[3])
+    checked = [content["handoff"][name][0] for name in ("decisions", "dead_ends", "findings")]
+    assert [claim["verified"] for claim in checked] == [True, True, True]
+    assert [claim["verified"] for claim in content["unverified"]] == [False]
+    # Nothing checks a constraint against the session, so it carries no label.
+    assert content["handoff"]["constraints"] == ["Keep Python 3.12"]
+
+
+def test_get_handoff_description_says_what_the_labels_mean():
+    assert '"verified":true' in GET_HANDOFF_DESCRIPTION and '"verified":false' in GET_HANDOFF_DESCRIPTION
+    assert "`unverified` list" in GET_HANDOFF_DESCRIPTION and "failed verification" in GET_HANDOFF_DESCRIPTION
+    assert "include_unverified=false" in GET_HANDOFF_DESCRIPTION
+    for reason in ('"citation"', '"support"', '"replaced"', '"outdated"'):
+        assert reason in GET_HANDOFF_DESCRIPTION
+
+
+def test_get_handoff_description_says_the_other_lists_are_not_checked():
+    assert "Nothing else is checked" in GET_HANDOFF_DESCRIPTION
+    assert "constraints and gotchas" in GET_HANDOFF_DESCRIPTION
 
 
 def test_freshness_included_when_given():
@@ -112,18 +145,18 @@ def block(body: str) -> str:
 
 def test_handoff_is_compact_json_with_non_ascii_kept():
     out = render_handoff(
-        "abc", make_record(summary="Réessai après coupure"), include_unverified=True, freshness="2 of 5 files changed"
+        "abc", make_record(summary="Réessai après coupure"), freshness="2 of 5 files changed"
     )
     assert out == block(
         '{"handoff":{"title":"Add retry to uploader","goal":"Survive network blips","status":"in_progress",'
-        '"summary":"Réessai après coupure","decisions":[{"what":"Use exponential backoff","why":"Avoids hammering",'
+        '"summary":"Réessai après coupure","decisions":[{"verified":true,"what":"Use exponential backoff","why":"Avoids hammering",'
         '"evidence":["e0003"]}]},'
         '"repo":{"remote":"github.com/o/n","branch":"main","commit":"' + "a" * 40 + '",'
         '"captured_at":"2026-12-01T12:00:00Z"},'
         '"source":{"tool":"codex","session_id":"s1","models":["m"],"author":"Ana",'
         '"started_at":"2026-12-01T12:00:00Z","ended_at":"2026-12-01T12:00:00Z"},'
         '"claim_confidence":{"decision:0":0.9},"freshness":"2 of 5 files changed",'
-        '"unverified":[{"kind":"decision","claim":{"what":"Switch to gRPC","why":"w","evidence":["e0009"]},'
+        '"unverified":[{"verified":false,"kind":"decision","claim":{"what":"Switch to gRPC","why":"w","evidence":["e0009"]},'
         '"reason":"citation"}]}'
     )
 

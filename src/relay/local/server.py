@@ -121,7 +121,7 @@ def build_server(tool: Tool, store: SessionStore, client: ServiceClient, cwd: Pa
 
     @server.tool(description=LOCAL_GET_HANDOFF_DESCRIPTION)
     @_readable
-    def get_handoff(id: str, include_unverified: bool = False) -> str:
+    def get_handoff(id: str, include_unverified: bool = True) -> str:
         record = client.get_handoff(id)
         return render_handoff(id, record, include_unverified=include_unverified, freshness=_freshness(cwd, record))
 

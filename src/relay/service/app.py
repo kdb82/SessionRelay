@@ -74,7 +74,7 @@ def build_mcp_server(store: HandoffStore, current_member: Callable[[], Member]) 
         return render_search(store.search(current_member(), query, files, repo, limit))
 
     @server.tool(description=GET_HANDOFF_DESCRIPTION)
-    def get_handoff(id: str, include_unverified: bool = False) -> str:
+    def get_handoff(id: str, include_unverified: bool = True) -> str:
         return render_handoff(id, store.get(current_member(), id), include_unverified=include_unverified)
 
     @server.tool(description=GET_EVIDENCE_DESCRIPTION)
