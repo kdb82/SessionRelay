@@ -13,8 +13,8 @@ Shapes checked against real transcripts on 2026-12-01:
   - Lines with isSidechain (subagents, plan decision D5) or isMeta (injected
     context such as skill text, not something the user typed) are skipped.
   - Other user lines the person didn't type are not user messages either (checked 2026-12-06):
-    compaction summaries (isCompactSummary), task notifications (origin.kind other than
-    "human"), slash commands, their output and interruptions (rowSource "local", "harness" or
+    compaction summaries (isCompactSummary), task notifications and other agents' notes
+    (origin.kind "task-notification" or "peer"; any other kind is kept), slash commands, their output and interruptions (rowSource "local", "harness" or
     "recorded"). Older transcripts lack those fields, so text that starts with one of the
     tool's own tags (<task-notification>, <command-name>, <system-reminder>, ...) is skipped
     too. Tool results on such a line are still read.
@@ -37,6 +37,7 @@ from relay.local.adapters.base import (
 FILE_EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
 _PATH_KEYS = ("file_path", "notebook_path", "path")
 _INJECTED_ROWS = {"local", "harness", "recorded"}
+_INJECTED_ORIGINS = {"task-notification", "peer"}  # the kinds seen in real transcripts; unknown kinds are kept
 _INJECTED_TEXT = re.compile(
     r"^\s*(?:<(?:task-notification|command-name|command-message|command-args|local-command-stdout|"
     r"local-command-stderr|local-command-caveat|system-reminder)\b|\[Request interrupted)"
@@ -134,7 +135,7 @@ def _is_conversation(line: dict) -> bool:
 def _injected(line: dict) -> bool:
     """A user line the person didn't type, going by the line's own metadata."""
     origin = line.get("origin")
-    if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+    if isinstance(origin, dict) and origin.get("kind") in _INJECTED_ORIGINS:
         return True
     return line.get("rowSource") in _INJECTED_ROWS or bool(line.get("isCompactSummary"))
 

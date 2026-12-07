@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime
 
+import pytest
+
 from relay.common.events import Event
 from relay.common.models import Decision, Handoff, HandoffRecord, RepoInfo, SourceInfo
 from relay.local.jev import JevError
@@ -249,7 +251,12 @@ def test_search_result_lines_from_sensitive_files_are_dropped():
 ADDRESS = "jane.doe" + "@" + "mail.example.org"
 
 
-def test_home_folders_are_hidden_in_text_and_paths():
+@pytest.fixture
+def home_is_ana(monkeypatch):
+    monkeypatch.setenv("HOME", "/Users/ana")
+
+
+def test_home_folders_are_hidden_in_text_and_paths(home_is_ana):
     event = ev(1, "Edit /Users/ana/proj/src/a.py done", kind="file_edit", path="/Users/ana/proj/src/a.py")
     out = redact([event], judge()).events[0]
     assert (out.text, out.path) == ("Edit ~/proj/src/a.py done", "~/proj/src/a.py")
@@ -262,8 +269,13 @@ def test_email_addresses_are_redacted_without_jev():
     assert fake.requests == []
 
 
-def test_final_scan_blocks_home_paths_and_emails():
+def test_final_scan_blocks_home_paths_and_emails(home_is_ana):
     assert final_scan(record("Edited /Users/ana/proj/a.py."), [], frozenset()) == ["record.handoff.summary: home_path"]
     assert final_scan(record(f"Ask {ADDRESS}."), [], frozenset()) == ["record.handoff.summary: email"]
-    evidence = [ev(1, "ok", kind="tool_result", path="/home/ana/a.py")]
+    evidence = [ev(1, "ok", kind="tool_result", path="/Users/ana/a.py")]
     assert final_scan(record(), evidence, frozenset()) == [f"evidence.e0001.path: home_path"]
+
+
+def test_container_paths_in_code_are_not_rewritten(home_is_ana):
+    edit = ev(1, 'Write {"content": "FROM node\\nWORKDIR /home/app\\nCOPY . /home/node/app"}', kind="file_edit", path="Dockerfile")
+    assert redact([edit], judge()).events[0].text == edit.text

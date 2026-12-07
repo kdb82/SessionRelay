@@ -242,3 +242,29 @@ def test_mcp_tools_act_as_the_calling_member(client, anonymous, store):
     assert theirs["isError"] is True
     mcp_call(anonymous, "search_handoffs", {"query": "retry"}, {"Authorization": f"Bearer {BO_TOKEN}"})
     assert store.search_calls[-1][0] == "Bo"
+
+
+@pytest.mark.parametrize("configured, host_header, status", [
+    ("relay.example.com", "relay.example.com", 200),
+    ("relay.example.com", "relay.example.com:443", 200),
+    ("relay.example.com", "evil.example", 421),
+    ("relay.example.com", "localhost:8787", 421),
+    (None, "localhost", 200),          # behind a local proxy the Host header has no port
+    (None, "127.0.0.1:8787", 200),
+    (None, "relay.example.com", 421),
+])
+def test_mcp_answers_only_for_its_configured_host(store, monkeypatch, configured, host_header, status):
+    if configured:
+        monkeypatch.setenv("RELAY_SERVICE_HOST", configured)
+    else:
+        monkeypatch.delenv("RELAY_SERVICE_HOST", raising=False)
+    with TestClient(create_app(store), base_url=f"http://{host_header}", headers=AUTH) as client:
+        response = client.post("/mcp/", json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                               headers={"accept": "application/json, text/event-stream"})
+    assert response.status_code == status
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+def test_api_description_pages_are_not_served(anonymous, client, path):
+    assert anonymous.get(path).status_code == 404
+    assert client.get(path).status_code == 404

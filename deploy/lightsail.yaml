@@ -1,0 +1,110 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Session Relay shared service on one Amazon Lightsail instance (plan D17):
+  Postgres with pgvector, the service and Caddy for HTTPS, with a static IP and a DNS name.
+
+Parameters:
+  DomainName:
+    Type: String
+    Description: The public host name for the service, for example relay.example.com
+    AllowedPattern: "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: The Route 53 hosted zone that DomainName belongs to
+  GitRef:
+    Type: String
+    Default: main
+    Description: The branch or tag of the repository to deploy
+  RepositoryUrl:
+    Type: String
+    Default: https://github.com/kdb82/SessionRelay.git
+    Description: The public Git repository to deploy from
+  InstanceName:
+    Type: String
+    Default: session-relay
+    AllowedPattern: "^[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]$"
+  AvailabilityZone:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: us-east-1a
+  BundleId:
+    Type: String
+    Default: micro_3_0
+    Description: The Lightsail plan. micro_3_0 is 1 GB of memory at $7 a month.
+
+Resources:
+  Instance:
+    Type: AWS::Lightsail::Instance
+    Properties:
+      InstanceName: !Ref InstanceName
+      AvailabilityZone: !Ref AvailabilityZone
+      BlueprintId: ubuntu_24_04
+      BundleId: !Ref BundleId
+      Networking:
+        Ports:
+          # SSH only from the Lightsail console's browser terminal, not from the internet.
+          - FromPort: 22
+            ToPort: 22
+            Protocol: tcp
+            CidrListAliases:
+              - lightsail-connect
+          # HTTP is needed for the certificate check and redirects to HTTPS.
+          - FromPort: 80
+            ToPort: 80
+            Protocol: tcp
+            Cidrs:
+              - 0.0.0.0/0
+            Ipv6Cidrs:
+              - "::/0"
+          - FromPort: 443
+            ToPort: 443
+            Protocol: tcp
+            Cidrs:
+              - 0.0.0.0/0
+            Ipv6Cidrs:
+              - "::/0"
+      AddOns:
+        - AddOnType: AutoSnapshot
+          Status: Enabled
+          AutoSnapshotAddOnRequest:
+            SnapshotTimeOfDay: "08:00"
+      UserData: !Sub |
+        #!/bin/bash
+        exec > /var/log/relay-bootstrap.log 2>&1
+        set -euxo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y
+        apt-get install -y git
+        mkdir -p /opt/relay
+        git clone --depth 1 --branch "${GitRef}" "${RepositoryUrl}" /opt/relay/app
+        RELAY_DOMAIN="${DomainName}" bash /opt/relay/app/deploy/bootstrap.sh
+      Tags:
+        - Key: project
+          Value: session-relay
+
+  StaticIp:
+    Type: AWS::Lightsail::StaticIp
+    DependsOn: Instance
+    Properties:
+      StaticIpName: !Sub "${InstanceName}-ip"
+      # The instance's name, which is what the attach call takes.
+      AttachedTo: !Ref InstanceName
+
+  DnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      TTL: "300"
+      ResourceRecords:
+        - !GetAtt StaticIp.IpAddress
+
+Outputs:
+  ServiceUrl:
+    Description: Set this as RELAY_SERVICE_URL on each member's machine
+    Value: !Sub "https://${DomainName}"
+  McpUrl:
+    Description: The read-only MCP endpoint for agents that connect over HTTP
+    Value: !Sub "https://${DomainName}/mcp/"
+  IpAddress:
+    Value: !GetAtt StaticIp.IpAddress

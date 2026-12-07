@@ -9,10 +9,11 @@
 Certain hits are always redacted. Uncertain hits go to Jev, which sees only the mask.
 """
 
+import functools
 import math
 import re
 from collections import Counter
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel
 
@@ -49,13 +50,10 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     )),
 ]
 
-# The home folder in a path names the user. Each pattern's match is replaced by "~" (or "-~"
-# in Claude Code's folder names, which spell a path with "-" for "/").
-_HOME_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"(?:(?<![\w.\-])|(?<=\\[nrt]))/(?:Users|home)/[A-Za-z0-9._\-]+(?=[/\\\"'`\s,;:)\]}>]|$)"), "~"),
-    (re.compile(r"\b[A-Za-z]:(\\{1,2})Users\1[A-Za-z0-9._\-]+(?=\1|[\"'`\s,;:)\]}>]|$)"), "~"),
-    (re.compile(r"(?<![^/\\\s\"'`])-(?:Users|home)-[A-Za-z0-9._]+(?=[-/\\\s\"'`]|$)"), "-~"),
-]
+# hide_home's guards: a home path must start where a path can start (not mid-word, but a JSON
+# escape such as "\n" may come right before it) and end at a path separator or the end of a word.
+_PATH_START = r"(?:(?<![\w.\-])|(?<=\\[nrt]))"
+_PATH_END = r"(?=[/\\\"'`\s,;:)\]}>]|$)"
 
 # "password = ..." style assignments. Uncertain: often code, not a value, so Jev decides.
 # Short values count too: a 7-character password is still a password.
@@ -105,14 +103,32 @@ def find_hits(text: str) -> list[Hit]:
     return _without_overlaps([h for h in hits if REDACTED_PREFIX not in text[h.start:h.end]], text)
 
 
-def hide_home(text: str) -> str:
-    for pattern, replacement in _HOME_PATTERNS:
+def hide_home(text: str, home: str | Path | None = None) -> str:
+    """Replace this machine's home folder with "~" wherever it starts a path, so no username is
+    shared. Only the real home folder is touched: "/home/app" in a Dockerfile stays as written.
+    Claude Code's folder names, which spell the path with "-" for "/", become "-~"."""
+    for pattern, replacement in _home_patterns(str(Path.home() if home is None else home)):
         text = pattern.sub(replacement, text)
     return text
 
 
-def has_home(text: str) -> bool:
-    return hide_home(text) != text
+def has_home(text: str, home: str | Path | None = None) -> bool:
+    return hide_home(text, home) != text
+
+
+@functools.lru_cache(maxsize=8)
+def _home_patterns(home: str) -> tuple[tuple[re.Pattern[str], str], ...]:
+    home = home.rstrip("/\\")
+    if not home:
+        return ()
+    forms = {home, home.replace("\\", "\\\\")}  # a Windows path is also seen with JSON's doubled backslashes
+    patterns = [
+        (re.compile(_PATH_START + re.escape(form) + _PATH_END), "~") for form in sorted(forms, key=len, reverse=True)
+    ]
+    dashed = re.sub(r"[^a-zA-Z0-9]", "-", home)  # "/Users/ana" -> "-Users-ana"
+    if dashed.startswith("-"):
+        patterns.append((re.compile(r"(?<![^/\\\s\"'`])" + re.escape(dashed) + r"(?=[-/\\\s\"'`]|$)"), "-~"))
+    return tuple(patterns)
 
 
 def mask(token: str) -> str:

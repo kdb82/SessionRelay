@@ -382,3 +382,9 @@ def test_init_schema_upgrades_a_pre_teams_database(embedder: FakeEmbedder):
     c = Scoped(upgraded, upgraded.add_member("beta", "Bo")[0])
     assert a.publish(record("s1"), []) != c.publish(record("s1", owner="relay-b"), [])
     assert len(b.search(None, None, None)) == 1
+
+
+def test_publish_by_a_member_removed_mid_request_is_not_found(raw: HandoffStore, store: Scoped):
+    raw.remove_member("alpha", "Ana")  # after the token check, before the publish
+    with pytest.raises(NotFound, match="Ana is no longer a member of team alpha"):
+        store.publish(record(), [])

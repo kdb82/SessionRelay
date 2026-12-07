@@ -364,3 +364,13 @@ def test_find_first_message_skips_injected_lines(root: Path, repo: Path):
     ])
     [candidate] = ClaudeCodeAdapter(root).find(repo)
     assert candidate.first_user_message == "build the parser"
+
+
+def test_unrecognized_origin_kinds_are_kept_as_user_messages(tmp_path: Path, repo: Path):
+    path = write_transcript(tmp_path / "s.jsonl", [
+        line("user", "sent from my phone", cwd=repo, origin={"kind": "some-future-kind"}),
+        line("user", "a teammate agent's note", cwd=repo, origin={"kind": "peer"}),
+        line("user", "background task finished", cwd=repo, origin={"kind": "task-notification"}),
+    ])
+    events = ClaudeCodeAdapter(tmp_path).read(path).events
+    assert [(e.kind, e.text) for e in events] == [("user_message", "sent from my phone")]

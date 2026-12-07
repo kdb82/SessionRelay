@@ -102,11 +102,71 @@ Codex skips hooks until you trust them. In the CLI, run `/hooks` and trust the t
 
 Each capture writes a log to `~/.relay/logs/<capture_id>.log`, and each hook error goes to `~/.relay/logs/hook.log`.
 
+## Hosting the shared service
+
+To share handoffs between machines, run the service on a server instead of `localhost`. The `deploy/` folder sets it up on one Amazon Lightsail instance (1 GB, $7 a month): Postgres, the service, and Caddy for HTTPS, all in Docker Compose.
+
+**What you need:** an AWS account, and a domain with a Route 53 hosted zone.
+
+### Deploy
+
+```bash
+aws cloudformation deploy --stack-name session-relay --template-file deploy/lightsail.yaml --parameter-overrides DomainName=relay.example.com HostedZoneId=Z0123456789
+```
+
+This creates the instance, a static IP and the DNS record. On first boot the instance installs Docker, clones this repository and starts the service. Allow about 10 minutes, then check:
+
+```bash
+curl https://relay.example.com/healthz
+```
+
+### Finish on the server
+
+Open the instance in the Lightsail console and choose **Connect using SSH**. SSH is open only to that browser terminal, not to the internet.
+
+1. Give the service its OpenAI key, which it needs to store and search handoffs. The script asks for the key without showing it:
+
+   ```bash
+   sudo /opt/relay/app/deploy/set-openai-key.sh
+   ```
+
+2. Create your team and its first member (see "Teams and members" below):
+
+   ```bash
+   sudo relay-admin create-team my-team
+   ```
+
+   ```bash
+   sudo relay-admin add-member my-team ana
+   ```
+
+### On each member's machine
+
+Add these to the shell profile, next to the other keys:
+
+```bash
+export RELAY_SERVICE_URL="https://relay.example.com"
+export RELAY_TOKEN="relay_..."
+```
+
+### Looking after it
+
+| Task | Command on the server |
+|---|---|
+| Deploy a newer version | `sudo /opt/relay/app/deploy/update.sh` |
+| See what's running | `sudo relay-compose ps` |
+| Read the service's log | `sudo relay-compose logs service` |
+| First-boot log | `sudo cat /var/log/relay-bootstrap.log` |
+
+- **Backups:** the database is dumped nightly to `/opt/relay/backups` and kept for 7 days, and Lightsail takes a daily snapshot of the whole instance (billed at $0.05 per GB a month).
+- **Secrets:** the database password and the OpenAI key live in `/opt/relay/.env`, readable only by root. Neither is in this repository or in the CloudFormation stack.
+- **Take it down:** `aws cloudformation delete-stack --stack-name session-relay` removes the instance, its IP and the DNS record, and with them every stored handoff. Snapshots are kept and billed until you delete them.
+
 ## Teams and members
 
 Every request to the shared service needs a member's token, and a member sees only their own team's handoffs. A handoff from another team looks like it doesn't exist. The service stores only a hash of each token.
 
-Members are managed with `relay-admin`, on the machine that runs the service. There is no admin page or endpoint: whoever can log in to that machine manages the members.
+Members are managed with `relay-admin`, on the machine that runs the service. On the hosted server it is `sudo relay-admin ...`; with local Docker Compose it is `docker compose exec service relay-admin ...`. There is no admin page or endpoint: whoever can log in to that machine manages the members.
 
 ```bash
 docker compose exec service relay-admin create-team my-team

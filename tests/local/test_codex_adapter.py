@@ -330,3 +330,17 @@ def test_compressed_rollouts_are_found_and_read(tmp_path: Path, repo: Path):
     [candidate] = adapter.find(repo)
     assert (candidate.session_id, candidate.transcript_path) == ("zipped", packed)
     assert [e.text for e in adapter.read(packed).events] == ["old session"]
+
+
+def test_damaged_compressed_rollout_does_not_break_find(tmp_path: Path, repo: Path):
+    import zstandard
+
+    root = tmp_path / "sessions"
+    write_rollout(root / "rollout-good.jsonl", [meta(repo, id="good"), user("current work")])
+    plain = write_rollout(tmp_path / "plain" / "rollout-old.jsonl", [meta(repo, id="old"), user("old " * 400)])
+    packed = zstandard.ZstdCompressor().compress(plain.read_bytes())
+    (root / "rollout-cut.jsonl.zst").write_bytes(packed[: len(packed) // 2])   # cut off mid-file
+    (root / "rollout-junk.jsonl.zst").write_bytes(b"this is not zstd data")
+    adapter = CodexAdapter(root)
+    assert "good" in [c.session_id for c in adapter.find(repo)]
+    assert adapter.read(root / "rollout-junk.jsonl.zst").events == []

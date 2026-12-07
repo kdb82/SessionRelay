@@ -60,6 +60,11 @@ class ServiceClient:
         if response.is_success:
             return response.json() if response.content else None
         if response.status_code == 401:
+            if self._headers:
+                raise ServiceError(
+                    "the team's service did not accept your member token; it may have been removed or "
+                    "rotated. Ask for a new one and set RELAY_TOKEN"
+                )
             raise ServiceError("not signed in to the team's service: set RELAY_TOKEN to your member token")
         detail = _detail(response)
         label = _STATUS_LABELS.get(response.status_code, f"service error {response.status_code}")

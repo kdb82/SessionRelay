@@ -1,0 +1,56 @@
+# The hosted shared service (plan D17): Postgres, the service and Caddy on one small server.
+# Started by deploy/bootstrap.sh with: relay-compose up -d --build
+# Values come from /opt/relay/.env (root-only), never from this file:
+#   RELAY_DOMAIN       the public host name, for HTTPS and the MCP host check
+#   POSTGRES_PASSWORD  generated on the server at first boot
+#   OPENAI_API_KEY     typed in on the server with deploy/set-openai-key.sh
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in /opt/relay/.env}
+      POSTGRES_DB: relay
+    volumes:
+      - relay-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relay -d relay"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    # No "ports": the database is reachable only from the other containers.
+
+  service:
+    build:
+      context: ..
+      dockerfile: src/relay/service/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://relay:${POSTGRES_PASSWORD}@db:5432/relay
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      RELAY_SERVICE_HOST: ${RELAY_DOMAIN:?set in /opt/relay/.env}
+    depends_on:
+      db:
+        condition: service_healthy
+    # No "ports": only Caddy talks to the service.
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - service
+
+volumes:
+  relay-db:
+  caddy-data:
+  caddy-config:

@@ -207,21 +207,21 @@ def test_things_that_only_look_like_emails_are_not_hits(text: str):
     assert [kind for kind, _ in tokens(text)] == []
 
 
-@pytest.mark.parametrize("text, hidden", [
-    ("/Users/ana/Documents/proj/src/a.py", "~/Documents/proj/src/a.py"),
-    ("cd /home/ana/proj && ls", "cd ~/proj && ls"),
-    ('{"file_path": "/Users/ana/proj/a.py"}', '{"file_path": "~/proj/a.py"}'),
-    ("file:///Users/ana/x.md and /Users/ana", "file://~/x.md and ~"),
-    ("C:\\Users\\ana\\proj\\a.py", "~\\proj\\a.py"),
-    ("C:\\\\Users\\\\ana\\\\proj", "~\\\\proj"),
-    ("~/.claude/projects/-Users-ana-Documents-proj/s.jsonl", "~/.claude/projects/-~-Documents-proj/s.jsonl"),
-    ("/private/tmp/claude-501/-Users-ana-Documents-proj/x", "/private/tmp/claude-501/-~-Documents-proj/x"),
-    ("Roles: 4\\n/Users/ana/.vscode/ext", "Roles: 4\\n~/.vscode/ext"),  # after an escaped newline
-    ("-Users-ana\n-Users-ana-Documents-proj", "-~\n-~-Documents-proj"),  # a folder listing
+@pytest.mark.parametrize("home, text, hidden", [
+    ("/Users/ana", "/Users/ana/Documents/proj/src/a.py", "~/Documents/proj/src/a.py"),
+    ("/home/ana", "cd /home/ana/proj && ls", "cd ~/proj && ls"),
+    ("/Users/ana", '{"file_path": "/Users/ana/proj/a.py"}', '{"file_path": "~/proj/a.py"}'),
+    ("/Users/ana", "file:///Users/ana/x.md and /Users/ana", "file://~/x.md and ~"),
+    ("C:\\Users\\ana", "C:\\Users\\ana\\proj\\a.py", "~\\proj\\a.py"),
+    ("C:\\Users\\ana", "C:\\\\Users\\\\ana\\\\proj", "~\\\\proj"),  # as written inside JSON
+    ("/Users/ana", "~/.claude/projects/-Users-ana-Documents-proj/s.jsonl", "~/.claude/projects/-~-Documents-proj/s.jsonl"),
+    ("/Users/ana", "/private/tmp/claude-501/-Users-ana-Documents-proj/x", "/private/tmp/claude-501/-~-Documents-proj/x"),
+    ("/Users/ana", "Roles: 4\\n/Users/ana/.vscode/ext", "Roles: 4\\n~/.vscode/ext"),  # after an escaped newline
+    ("/Users/ana", "-Users-ana\n-Users-ana-Documents-proj", "-~\n-~-Documents-proj"),  # a folder listing
 ])
-def test_hide_home_replaces_the_home_folder_with_a_tilde(text: str, hidden: str):
-    assert hide_home(text) == hidden
-    assert has_home(text) and not has_home(hidden)
+def test_hide_home_replaces_the_home_folder_with_a_tilde(home: str, text: str, hidden: str):
+    assert hide_home(text, home) == hidden
+    assert has_home(text, home) and not has_home(hidden, home)
 
 
 @pytest.mark.parametrize("text", [
@@ -229,7 +229,22 @@ def test_hide_home_replaces_the_home_folder_with_a_tilde(text: str, hidden: str)
     "GET /api/Users/42 returned 200",
     "see docs/home/index.md",
     "the Users table",
+    "WORKDIR /home/app",                      # a container's path, not this user's home
+    "COPY . /home/node/app",
+    "/Users/anabel/proj and /Users/an",       # other names that only start the same
+    "tool -home-dir /srv --Users-list",
+    "scp x deploy@host:/home/deploy/app",
 ])
-def test_hide_home_leaves_other_text_alone(text: str):
-    assert hide_home(text) == text
-    assert not has_home(text)
+def test_hide_home_leaves_everything_else_alone(text: str):
+    assert hide_home(text, "/Users/ana") == text
+    assert not has_home(text, "/Users/ana")
+
+
+def test_hide_home_defaults_to_this_machines_home(monkeypatch):
+    monkeypatch.setenv("HOME", "/Users/ana")
+    assert hide_home("/Users/ana/proj and /Users/bo/proj") == "~/proj and /Users/bo/proj"
+
+
+@pytest.mark.parametrize("home", ["/", ""])
+def test_hide_home_does_nothing_without_a_real_home(home: str):
+    assert hide_home("/usr/bin and /", home) == "/usr/bin and /"

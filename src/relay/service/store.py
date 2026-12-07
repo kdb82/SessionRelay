@@ -81,6 +81,14 @@ class HandoffStore:
             record.owner_relay_id, record.capture_version, record.repo.remote, source.author,
             record.repo.captured_at, Jsonb(record.model_dump(mode="json")), embedding,
         )
+        try:
+            return self._save(member, record, evidence, values)
+        except psycopg.errors.ForeignKeyViolation as error:
+            # The member was removed after their token was checked and before this write.
+            raise NotFound(f"{member.name} is no longer a member of team {member.team}") from error
+
+    def _save(self, member: Member, record: HandoffRecord, evidence: list[Event], values: tuple) -> str:
+        source = record.source
         with self._connect() as db:
             while True:
                 inserted = db.execute(

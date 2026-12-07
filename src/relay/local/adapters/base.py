@@ -55,14 +55,18 @@ def get_adapter(tool: Tool) -> Adapter:
 def read_jsonl(path: Path) -> Iterator[dict]:
     """Yield each JSON object line. Lines that don't parse are skipped, which
     covers a transcript still being written (its last line cut off). A ".zst"
-    file is decompressed first (Codex compresses rollouts older than about a week)."""
+    file is decompressed first (Codex compresses rollouts older than about a week); a
+    damaged one yields the lines before the damage and then stops."""
     if path.suffix == ".zst":
         import io
 
         import zstandard
 
-        with path.open("rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as reader:
-            yield from _json_objects(io.TextIOWrapper(reader, encoding="utf-8", errors="replace"))
+        try:
+            with path.open("rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as reader:
+                yield from _json_objects(io.TextIOWrapper(reader, encoding="utf-8", errors="replace"))
+        except (zstandard.ZstdError, EOFError):
+            pass  # a damaged or half-written file: keep the lines read so far
         return
     with path.open(encoding="utf-8", errors="replace") as f:
         yield from _json_objects(f)

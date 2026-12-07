@@ -1,0 +1,6 @@
+# Caddy gets and renews the HTTPS certificate for the domain on its own, and redirects
+# port 80 to 443. For "localhost" it uses its own local certificate instead.
+{$RELAY_DOMAIN} {
+	encode gzip
+	reverse_proxy service:8787
+}

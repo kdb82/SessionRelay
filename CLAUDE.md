@@ -68,7 +68,7 @@ uv run mutmut results                               # list surviving mutants; `u
 
 - `service/store.py` is only covered by `db` tests, so mutmut reports its mutants as "no tests". To mutate it, run mutmut with `pytest_add_cli_args = ["-m", "db"]`, `only_mutate` set to the store and `--max-children 1` (its tests share one database).
 - `live` tests call OpenAI, Anthropic or TypeSafe and cost money. Ask before running them, and say what data will be sent.
-- API keys come only from the environment: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `TYPESAFE_API_KEY`. They are never written to config or compose files.
+- API keys come only from the environment: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `TYPESAFE_API_KEY`, and a member's `RELAY_TOKEN`. They are never written to config or compose files, or to anything in this repository. One exception: the hosted server keeps its own OpenAI key and database password in `/opt/relay/.env`, a root-only file outside the repository, which a person fills in on the server with `deploy/set-openai-key.sh`.
 - Test secrets are fake and built at run time (for example `"sk-" + "a1B2" * 12`), never pasted in as literals.
 
 ## Check live docs, not memory

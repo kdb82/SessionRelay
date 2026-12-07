@@ -22,6 +22,7 @@ from contextvars import ContextVar
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel
 
 from relay.common.events import Event
@@ -87,11 +88,13 @@ def build_mcp_server(store: HandoffStore, current_member: Callable[[], Member]) 
 def create_app(store: HandoffStore) -> FastAPI:
     mcp_member: ContextVar[Member] = ContextVar("mcp_member")
     mcp_server = build_mcp_server(store, mcp_member.get)
+    host = os.environ.get("RELAY_SERVICE_HOST", "127.0.0.1")
     mcp_app = mcp_server.streamable_http_app(
         streamable_http_path="/",
         stateless_http=True,
         json_response=True,
-        host=os.environ.get("RELAY_SERVICE_HOST", "127.0.0.1"),
+        host=host,
+        transport_security=_host_check(host),
     )
 
     @asynccontextmanager
@@ -99,7 +102,8 @@ def create_app(store: HandoffStore) -> FastAPI:
         async with mcp_server.session_manager.run():
             yield
 
-    app = FastAPI(title="Session Relay", lifespan=lifespan)
+    # No /docs, /redoc or /openapi.json: /healthz is the only route open without a token (plan D16).
+    app = FastAPI(title="Session Relay", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
     def signed_in(authorization: str | None = Header(default=None)) -> Member:
         member = _member_for(store, authorization)
@@ -155,6 +159,22 @@ def main() -> None:
     store = HandoffStore(dsn, OpenAIEmbedder(os.environ.get("OPENAI_API_KEY", "")))
     store.init_schema()
     uvicorn.run(create_app(store), host=os.environ.get("RELAY_LISTEN", "0.0.0.0"), port=PORT)
+
+
+_LOCAL_NAMES = ["127.0.0.1", "localhost", "[::1]"]
+
+
+def _host_check(host: str) -> TransportSecuritySettings:
+    """The MCP endpoint answers only for its own name: the configured public host, or this
+    machine's local names when none is set. The port is optional, since a proxy in front
+    forwards the Host header without one."""
+    names = _LOCAL_NAMES if host in ("127.0.0.1", "localhost", "::1") else [host]
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[form for name in names for form in (name, f"{name}:*")],
+        allowed_origins=[f"{scheme}://{form}" for name in names for form in (name, f"{name}:*")
+                         for scheme in ("http", "https")],
+    )
 
 
 _NOT_SIGNED_IN = "a member token is required: send it as 'Authorization: Bearer <token>'"

@@ -104,11 +104,17 @@ def test_client_sends_the_bearer_token():
     assert seen == [f"Bearer {ANA_TOKEN}", None]
 
 
-def test_missing_or_wrong_token_is_a_readable_error(store: MemoryStore):
+def test_missing_token_is_a_readable_error(store: MemoryStore):
     with TestClient(create_app(store), base_url="http://localhost:8787") as http:
-        for token in (None, "relay_" + "zz" * 21):
-            with pytest.raises(ServiceError, match="not signed in to the team's service: set RELAY_TOKEN to your member token"):
-                ServiceClient("http://localhost:8787", token=token, http=http).search("q", None, None, 10)
+        with pytest.raises(ServiceError, match="not signed in to the team's service: set RELAY_TOKEN to your member token"):
+            ServiceClient("http://localhost:8787", http=http).search("q", None, None, 10)
+
+
+def test_rejected_token_says_it_was_not_accepted(store: MemoryStore):
+    with TestClient(create_app(store), base_url="http://localhost:8787") as http:
+        with pytest.raises(ServiceError, match="the team's service did not accept your member token; it may have been "
+                                               "removed or rotated. Ask for a new one and set RELAY_TOKEN"):
+            ServiceClient("http://localhost:8787", token="relay_" + "zz" * 21, http=http).search("q", None, None, 10)
 
 
 def test_another_teams_handoff_reads_as_not_found(client: ServiceClient, store: MemoryStore):

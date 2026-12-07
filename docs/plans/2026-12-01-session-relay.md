@@ -1165,3 +1165,10 @@ relay-admin list-members [<team>]
 3. Tokens never appear in logs, error messages, `list-members` output or the database.
 4. The server answers only on 443 (and 80 for the redirect); Postgres is not reachable from the internet.
 5. An agent on a teammate's machine with no `RELAY_TOKEN` gets one clear line telling it what to set.
+
+## Notes from building Phase 7 (2026-12-06)
+
+- **Tasks 20 and 21** were built together: once every store call needs a member, the service cannot call the store without authentication.
+- **Task 21:** the MCP endpoint's host check is now explicit. The SDK only checks the Host header when configured for localhost, and then requires a port, which a proxy does not forward. The endpoint now answers only for `RELAY_SERVICE_HOST` (or the local names when unset), with or without a port.
+- **Task 22:** the command's entry point is `relay.service.admin:run`. Database errors print only their type, because the driver's message can quote the connection string.
+- **Task 23:** SSH is open only to the Lightsail console's browser terminal (`lightsail-connect`), so no key pair is needed. The `aws-secrets-manager` skill named in the user's rules is not in the catalog, and a Lightsail instance has no IAM role to read Secrets Manager with; the OpenAI key is typed on the server with `deploy/set-openai-key.sh`. The image puts `.venv/bin` on `PATH` so `relay-admin` runs inside the container. Tested locally with the production Compose file and `localhost` as the domain.

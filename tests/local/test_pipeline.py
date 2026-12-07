@@ -137,9 +137,19 @@ def test_final_scan_failure_lists_every_problem():
     )
 
 
-def test_local_path_remote_has_its_home_folder_hidden():
+def test_local_path_remote_has_its_home_folder_hidden(monkeypatch):
+    monkeypatch.setenv("HOME", "/Users/ana")
     captured = session("saw 503s", "chose backoff")
     captured = captured.model_copy(update={"repo": captured.repo.model_copy(update={"remote": "/Users/ana/repos/app"})})
     result = run_pipeline(captured, judge(), FakeDistiller([GOOD]), relay_id="r", capture_version=1)
     assert result.failure is None
     assert result.record.repo.remote == "~/repos/app"
+
+
+def test_author_that_trips_the_rules_is_redacted_not_a_blocked_publish():
+    captured = session("saw 503s", "chose backoff")
+    address = "ana" + "@" + "mail.example.org"
+    captured = captured.model_copy(update={"source": captured.source.model_copy(update={"author": address})})
+    result = run_pipeline(captured, judge(), FakeDistiller([GOOD]), relay_id="r", capture_version=1)
+    assert result.failure is None
+    assert result.record.source.author == "[REDACTED:email]"

@@ -52,7 +52,8 @@ def run_pipeline(
         unverified=verified.unverified,
         claim_confidence=verified.claim_confidence,
         repo=session.repo.model_copy(update={"remote": hide_home(session.repo.remote) if session.repo.remote else None}),
-        source=session.source,
+        # The author is git's user.name, which redaction never saw; clean it the same way.
+        source=session.source.model_copy(update={"author": _scrub(hide_home(author)) if (author := session.source.author) else None}),
         distiller=distiller.name,
         capture_version=capture_version,
         usage={
