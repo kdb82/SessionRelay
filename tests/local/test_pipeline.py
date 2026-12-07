@@ -222,7 +222,7 @@ def test_earlier_decision_replaced_by_new_events_is_dropped_and_noted():
 
     def answer(state, qid, q):
         if qid.startswith("rep"):
-            return 0.9 if state["decisions"]["d" + qid[3:]]["what"] == "Use backoff" else 0.1
+            return 0.9 if '"Use backoff"' in q.text else 0.1
         return 0.1 if qid.startswith("out") else 0.9
 
     result, _, _ = continue_capture(first_capture(), answer=answer, handoffs=(update,))
@@ -351,7 +351,7 @@ def test_full_capture_drops_a_finding_a_later_event_contradicts():
 
     def answer(state, qid, q):
         if qid.startswith("out"):
-            return 0.9 if "Nothing is deployed" in state["claims"]["c" + qid[3:]] else 0.1
+            return 0.9 if "Nothing is deployed" in q.text else 0.1
         return 0.1 if qid.startswith("rep") else 0.9
 
     record = run_pipeline(session("nothing deployed", "deployed it"), judge(answer), FakeDistiller([handoff]),
@@ -368,13 +368,24 @@ JOINED_PATH = "tests/fixtures/claude_code/" + "-".join(["11111111", "2222", "333
 def test_unclear_value_the_distiller_composed_is_redacted_and_noted():
     from relay.common.models import FileTouched
 
+    unclear = "qX7v" + "Lp2Nw9Rt" * 4
+    files = [FileTouched(path=f"logs/runs/{unclear}.json", change="created", role="log")]
+    result = run_pipeline(session("saw 503s", "chose backoff"), judge(), FakeDistiller([GOOD.model_copy(update={"files": files})]),
+                          relay_id="r", capture_version=1)
+    assert result.failure is None
+    assert result.record.handoff.files[0].path == "logs/runs/[REDACTED:high_entropy].json"
+    assert result.record.diagnostics == ["redacted an unclear value in record.handoff.files[0].path"]
+    assert result.record.handoff.decisions == GOOD.decisions
+
+
+def test_file_path_joined_from_harmless_names_is_published_as_written():
+    from relay.common.models import FileTouched
+
     handoff = GOOD.model_copy(update={"files": [FileTouched(path=JOINED_PATH, change="created", role="fixture")]})
     result = run_pipeline(session("saw 503s", "chose backoff"), judge(), FakeDistiller([handoff]),
                           relay_id="r", capture_version=1)
     assert result.failure is None
-    assert result.record.handoff.files[0].path == "[REDACTED:high_entropy].jsonl"
-    assert result.record.diagnostics == ["redacted an unclear value in record.handoff.files[0].path"]
-    assert result.record.handoff.decisions == GOOD.decisions
+    assert (result.record.handoff.files[0].path, result.record.diagnostics) == (JOINED_PATH, [])
 
 
 def test_known_secret_format_still_blocks_even_beside_an_unclear_value():

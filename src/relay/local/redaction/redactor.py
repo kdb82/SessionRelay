@@ -18,6 +18,11 @@ redact_record(record, clearance)
   call: when unsure, redact. Known secret formats are left alone, so the final scan
   still stops them (plan D26).
 
+  In both this and the final scan, a file path in the handoff's file list is judged one
+  folder or file name at a time, so one unclear name costs only that name and a path of
+  harmless names is published whole. A name is also clear if it is part of a path Jev
+  cleared, since that path is published in the evidence anyway (plan D27).
+
 final_scan(record, evidence, clearance)
   Reruns the rules over everything about to be published, with no Jev call. A hit
   passes only if Jev cleared that exact token, or it is a value code wrote (commit
@@ -40,6 +45,7 @@ from relay.local.redaction.rules import Hit, find_hits, has_home, hide_home, is_
 _CONTEXT_CHARS = 200
 _WORD = re.compile(r"[^\s\"'`<>|;&()]+")
 _LINE_PATH = re.compile(r"^([^\s:]+):")
+_FILE_PATH_FIELD = re.compile(r"record\.handoff\.files\[\d+\]\.path")
 
 
 class RedactionResult(BaseModel):
@@ -94,7 +100,7 @@ def redact_record(record: HandoffRecord, clearance: frozenset[str]) -> tuple[Han
             return [clean(item, f"{path}[{index}]") for index, item in enumerate(value)]
         if not isinstance(value, str):
             return value
-        unclear = [h for h in find_hits(value) if not h.certain and value[h.start:h.end] not in allowed]
+        unclear = [h for h in _unjudged(path, value, allowed) if not h.certain]
         if not unclear:
             return value
         changed.append(path)
@@ -123,6 +129,26 @@ def _allowed(record: HandoffRecord, clearance: frozenset[str]) -> set[str]:
     return set(clearance) | {
         value for value in (record.repo.commit, record.source.session_id, record.owner_relay_id) if value
     }
+
+
+def _unjudged(field: str, text: str, allowed: set[str]) -> list[Hit]:
+    """The hits in a value about to be published that nothing allows."""
+    hits = find_hits(text)
+    if _FILE_PATH_FIELD.fullmatch(field):
+        # Known formats are still looked for across the whole path; only unclear values go name by name.
+        hits = [h for h in hits if h.certain] + _unclear_names(text)
+        allowed = allowed | {name for value in allowed for name in value.split("/")}
+    return [h for h in hits if text[h.start:h.end] not in allowed]
+
+
+def _unclear_names(path: str) -> list[Hit]:
+    """The unclear hits inside each folder or file name of a path, placed where they are in the path."""
+    hits, start = [], 0
+    for name in path.split("/"):
+        hits += [h.model_copy(update={"start": h.start + start, "end": h.end + start})
+                 for h in find_hits(name) if not h.certain]
+        start += len(name) + 1
+    return hits
 
 
 def _digest(token: str) -> str:
@@ -218,11 +244,8 @@ def _strings(value: Any, path: str):
 
 
 def _problems(field: str, text: str, allowed: set[str]) -> list[str]:
-    reasons = [
-        f"{field}: {hit.kind}"  # names the field and the kind, never the value
-        for hit in find_hits(text)
-        if text[hit.start:hit.end] not in allowed
-    ]
+    # Names the field and the kind, never the value.
+    reasons = [f"{field}: {hit.kind}" for hit in _unjudged(field, text, allowed)]
     if has_home(text):
         reasons.append(f"{field}: home_path")
     return reasons

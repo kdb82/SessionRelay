@@ -351,10 +351,10 @@ def test_redact_record_reaches_list_items_and_names_each_field_once():
     from relay.common.models import FileTouched
 
     original = record(summary=f"{RANDOM} and again {RANDOM}")
-    files = [FileTouched(path="src/a.py", change="edited", role="r"), FileTouched(path=JOINED_PATH, change="created", role="r")]
+    files = [FileTouched(path="src/a.py", change="edited", role="r"), FileTouched(path=f"logs/{RANDOM}.json", change="created", role="r")]
     original = original.model_copy(update={"handoff": original.handoff.model_copy(update={"files": files})})
     cleaned, fields = redact_record(original, frozenset())
-    assert [f.path for f in cleaned.handoff.files] == ["src/a.py", "[REDACTED:high_entropy].jsonl"]
+    assert [f.path for f in cleaned.handoff.files] == ["src/a.py", "logs/[REDACTED:high_entropy].json"]
     assert cleaned.handoff.summary == "[REDACTED:high_entropy] and again [REDACTED:high_entropy]"
     assert fields == ["record.handoff.summary", "record.handoff.files[1].path"]
 
@@ -363,3 +363,68 @@ def test_redact_record_replaces_an_assigned_value():
     cleaned, fields = redact_record(record(summary=f"set password = {PASSWORD} in the config"), frozenset())
     assert cleaned.handoff.summary == "set password = [REDACTED:assigned_secret] in the config"
     assert fields == ["record.handoff.summary"]
+
+
+# --- a file path in the handoff is judged one folder or file name at a time (plan D27) ------
+
+def with_file(path: str, summary: str = "Done."):
+    from relay.common.models import FileTouched
+
+    original = record(summary=summary)
+    files = [FileTouched(path=path, change="created", role="r")]
+    return original.model_copy(update={"handoff": original.handoff.model_copy(update={"files": files})})
+
+
+def test_file_path_made_of_harmless_names_is_published_whole():
+    original = with_file(JOINED_PATH)  # as one token it looks random; no name in it does
+    assert redact_record(original, frozenset()) == (original, [])
+    assert final_scan(original, [], frozenset()) == []
+
+
+def test_only_the_unclear_name_in_a_file_path_is_redacted():
+    original = with_file(f"logs/runs/{RANDOM}.json")
+    assert final_scan(original, [], frozenset()) == ["record.handoff.files[0].path: high_entropy"]
+    cleaned, fields = redact_record(original, frozenset())
+    assert cleaned.handoff.files[0].path == "logs/runs/[REDACTED:high_entropy].json"
+    assert fields == ["record.handoff.files[0].path"]
+    assert final_scan(cleaned, [], frozenset()) == []
+
+
+def test_name_from_a_path_jev_cleared_is_clear_in_another_file_path():
+    cleared = frozenset({f"sessions/2026/{RANDOM}"})  # Jev cleared the whole path it saw in the session
+    original = with_file(f"tests/fixtures/{RANDOM}.jsonl")
+    assert redact_record(original, cleared) == (original, [])
+    assert final_scan(original, [], cleared) == []
+
+
+def test_name_from_a_cleared_path_is_not_clear_outside_a_file_path():
+    cleared = frozenset({f"sessions/2026/{RANDOM}"})
+    original = record(summary=f"see {RANDOM}")
+    assert final_scan(original, [], cleared) == ["record.handoff.summary: high_entropy"]
+    assert redact_record(original, cleared)[0].handoff.summary == "see [REDACTED:high_entropy]"
+
+
+def test_path_in_ordinary_text_is_still_judged_as_one_token():
+    cleaned, fields = redact_record(with_file("src/a.py", summary=f"see {JOINED_PATH}"), frozenset())
+    assert cleaned.handoff.summary == "see [REDACTED:high_entropy].jsonl"
+    assert fields == ["record.handoff.summary"]
+
+
+def test_known_secret_format_in_a_file_path_still_blocks():
+    original = with_file(f"config/{KEY}/settings.py")
+    cleaned, fields = redact_record(original, frozenset())
+    assert (cleaned, fields) == (original, [])
+    assert final_scan(cleaned, [], frozenset()) == ["record.handoff.files[0].path: openai_key"]
+
+
+def test_evidence_paths_are_still_judged_as_one_token():
+    evidence = [ev(1, "ok", kind="tool_result", path=JOINED_PATH)]
+    assert final_scan(record(), evidence, frozenset()) == ["evidence.e0001.path: high_entropy"]
+
+
+def test_every_unclear_name_in_a_file_path_is_redacted_where_it_stands():
+    original = with_file(f"{RANDOM}/logs/{OTHER_RANDOM}.json")
+    cleaned, fields = redact_record(original, frozenset())
+    assert cleaned.handoff.files[0].path == "[REDACTED:high_entropy]/logs/[REDACTED:high_entropy].json"
+    assert fields == ["record.handoff.files[0].path"]
+    assert final_scan(original, [], frozenset()) == ["record.handoff.files[0].path: high_entropy"] * 2
