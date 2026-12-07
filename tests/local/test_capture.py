@@ -265,3 +265,18 @@ def test_main_passes_full_through(store: SessionStore, monkeypatch: pytest.Monke
     monkeypatch.setattr(capture, "run_capture", lambda capture_id, store, **deps: seen.update(id=capture_id, full=deps["full"]))
     capture.main()
     assert seen == {"id": "cap-9", "full": full}
+
+
+def test_run_capture_logs_how_long_each_part_took(store: SessionStore, session: Session, capsys):
+    import re
+
+    run(store, session)
+    log = capsys.readouterr().err
+    assert re.search(r"^read \d+\.\d{3}s, pipeline \d+\.\d{3}s$", log, re.M)
+    assert re.search(r"^publish \d+\.\d{3}s$", log, re.M)
+
+
+def test_local_capture_logs_no_publish_time(store: SessionStore, session: Session, capsys):
+    run(store, session, local=True)
+    log = capsys.readouterr().err
+    assert "pipeline " in log and "publish " not in log

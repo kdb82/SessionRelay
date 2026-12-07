@@ -20,6 +20,7 @@ Outcomes of run_capture:
 import os
 import subprocess
 import sys
+import time
 import traceback
 
 from relay.local.adapters.base import get_adapter
@@ -62,9 +63,12 @@ def run_capture(capture_id: str, store: SessionStore, *, judge: Judge, distiller
         session = store.get(capture.session_id)
         if session is None:
             raise LookupError(f"session {capture.session_id} is not registered")
+        started = time.perf_counter()
         captured = get_adapter(session.tool).read(session.transcript_path)
+        read_done = time.perf_counter()
         result = run_pipeline(captured, judge, distiller, relay_id=store.relay_id, capture_version=capture.version,
                               previous=None if full else _previous(store, capture.session_id))
+        print(f"read {read_done - started:.3f}s, pipeline {time.perf_counter() - read_done:.3f}s", file=sys.stderr)
         if result.record is None:
             store.finish_capture(capture_id, "failed", reason=result.failure)
             return
@@ -73,6 +77,7 @@ def run_capture(capture_id: str, store: SessionStore, *, judge: Judge, distiller
         if capture.local:
             store.finish_capture(capture_id, "done", **saved)
             return
+        publish_started = time.perf_counter()
         try:
             handoff_id = client.publish(result.record, result.evidence)
         except ServiceError as error:
@@ -82,6 +87,7 @@ def run_capture(capture_id: str, store: SessionStore, *, judge: Judge, distiller
                 **saved,
             )
             return
+        print(f"publish {time.perf_counter() - publish_started:.3f}s", file=sys.stderr)
         store.finish_capture(capture_id, "done", handoff_id=handoff_id, **saved)
     except Exception as error:
         traceback.print_exc()  # goes to <home>/logs/<capture_id>.log

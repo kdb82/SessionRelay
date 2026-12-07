@@ -10,9 +10,15 @@ given that capture as `previous`, only the events after it are judged by Jev and
 the distiller, and its verified claims are kept as they are. The pipeline starts over from
 the whole transcript when it cannot continue safely: the pipeline version changed, or the
 events the earlier capture saw are no longer the same.
+
+The record's usage says what the capture cost: Jev requests and tokens, distiller tokens,
+and under "stages" the seconds and Jev use of each step, so a slow or costly step shows.
 """
 
 import hashlib
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Literal
 
 from pydantic import BaseModel
@@ -21,7 +27,7 @@ from relay.common.events import CapturedSession, Event
 from relay.common.models import SCHEMA_VERSION, HandoffRecord
 from relay.local.distill.base import Distiller, DistillError, Usage
 from relay.local.distill.session import distill_increment, distill_session
-from relay.local.jev import JevError
+from relay.local.jev import Jev, JevError
 from relay.local.judge import Judge
 from relay.local.redaction import final_scan, redact
 from relay.local.redaction.rules import find_hits, hide_home, redaction_marker
@@ -30,6 +36,7 @@ from relay.local.verify import verify as verify_claims
 
 NOTHING_TO_HAND_OFF = "nothing to hand off"
 _BLOCKED = "final scan blocked publish"
+_STAGES = ("redact", "trim", "distill", "verify", "final_scan")
 
 
 PIPELINE_VERSION = 1  # raise when redaction rules, trimming or event IDs change, so old checkpoints are not reused
@@ -77,26 +84,34 @@ def _run(
     previous: Previous | None, *, may_continue: bool,
 ) -> PipelineResult:
     jev_requests, jev_tokens = judge.jev.requests_made, judge.jev.tokens_used
+    meter = _Meter(judge.jev)
     same_rules = previous is not None and previous.state.pipeline_version == PIPELINE_VERSION
     base = previous if may_continue and same_rules and _continues(previous.state, session.events) else None
 
     try:
         # Verdicts are keyed by the token's hash, so they hold even when the capture starts over.
-        redaction = redact(session.events, judge, known=previous.state.verdicts if same_rules else None)
+        with meter.stage("redact"):
+            redaction = redact(session.events, judge, known=previous.state.verdicts if same_rules else None)
         if base is None:
-            kept = judge.trim(redaction.events)
+            with meter.stage("trim"):
+                kept = judge.trim(redaction.events)
             if not kept:
                 return _failed(NOTHING_TO_HAND_OFF)
-            handoff, distill_usage = distill_session(kept, distiller)
-            verified = verify_claims(handoff, kept, judge, distiller)
+            with meter.stage("distill"):
+                handoff, distill_usage = distill_session(kept, distiller)
+            with meter.stage("verify"):
+                verified = verify_claims(handoff, kept, judge, distiller)
             diagnostics = verified.diagnostics
         else:
             new_events = redaction.events[base.state.events_seen:]
-            new_kept = judge.trim(new_events) if new_events else []
+            with meter.stage("trim"):
+                new_kept = judge.trim(new_events) if new_events else []
             kept = base.evidence + new_kept
             if new_kept:
-                update, distill_usage = distill_increment(base.record.handoff, new_kept, distiller)
-                verified = verify_increment(base.record, update, kept, new_kept, judge, distiller)
+                with meter.stage("distill"):
+                    update, distill_usage = distill_increment(base.record.handoff, new_kept, distiller)
+                with meter.stage("verify"):
+                    verified = verify_increment(base.record, update, kept, new_kept, judge, distiller)
             else:  # nothing new worth handing off: the earlier handoff stands (plan D22)
                 distill_usage = []
                 verified = Verified(
@@ -131,7 +146,10 @@ def _run(
         diagnostics=diagnostics,
     )
 
-    problems = final_scan(record, kept, redaction.clearance)
+    with meter.stage("final_scan"):
+        problems = final_scan(record, kept, redaction.clearance)
+    # Added after the scan so the scan's own time is in it: numbers and fixed names, written by code.
+    record.usage["stages"] = meter.stages
     if problems:
         blocked = _failed(_BLOCKED + ": " + "; ".join(problems))
         return blocked.model_copy(update={"mode": "full" if base is None else "incremental"})
@@ -141,6 +159,25 @@ def _run(
     )
     return PipelineResult(record=record, evidence=kept, failure=None, state=state,
                           mode="full" if base is None else "incremental")
+
+
+class _Meter:
+    """How long each stage took and how much it asked of Jev."""
+
+    def __init__(self, jev: Jev):
+        self._jev = jev
+        self.stages = {name: {"seconds": 0.0, "jev_requests": 0, "jev_tokens": 0} for name in _STAGES}
+
+    @contextmanager
+    def stage(self, name: str) -> Iterator[None]:
+        started, requests, tokens = time.perf_counter(), self._jev.requests_made, self._jev.tokens_used
+        try:
+            yield
+        finally:
+            measured = self.stages[name]
+            measured["seconds"] = round(measured["seconds"] + time.perf_counter() - started, 3)
+            measured["jev_requests"] += self._jev.requests_made - requests
+            measured["jev_tokens"] += self._jev.tokens_used - tokens
 
 
 def _continues(state: CaptureState, events: list[Event]) -> bool:

@@ -47,7 +47,7 @@ def test_happy_path_builds_record():
 
 def test_usage_has_all_stages():
     record = run_pipeline(session("a", "b"), judge(), FakeDistiller([GOOD]), relay_id="r", capture_version=1).record
-    assert set(record.usage) == {"jev", "distiller", "retries"}
+    assert set(record.usage) == {"jev", "distiller", "retries", "stages"}
     assert record.usage["jev"]["requests"] > 0
     assert record.usage["distiller"]["calls"] == 1
     assert record.usage["retries"]["calls"] == 0
@@ -314,3 +314,32 @@ def test_verdicts_from_another_pipeline_version_are_not_reused():
     result, fake_jev, _ = continue_capture(previous, texts=(f"request id {token}", "chose backoff"))
     assert result.mode == "full"
     assert [qid for _, questions in fake_jev.requests for qid in questions if qid.startswith("c")] == ["c0"]
+
+
+def test_usage_measures_each_stage():
+    record = run_pipeline(session("a", "b"), judge(), FakeDistiller([GOOD]), relay_id="r", capture_version=1).record
+    stages = record.usage["stages"]
+    assert list(stages) == ["redact", "trim", "distill", "verify", "final_scan"]
+    for measured in stages.values():
+        assert set(measured) == {"seconds", "jev_requests", "jev_tokens"}
+        assert isinstance(measured["seconds"], float) and measured["seconds"] >= 0
+    assert sum(m["jev_requests"] for m in stages.values()) == record.usage["jev"]["requests"]
+    assert stages["trim"]["jev_requests"] > 0 and stages["verify"]["jev_requests"] > 0
+    assert (stages["distill"]["jev_requests"], stages["final_scan"]["jev_requests"]) == (0, 0)
+
+
+def test_stage_seconds_come_from_the_clock(monkeypatch):
+    ticks = iter(range(100))
+    monkeypatch.setattr("relay.local.pipeline.time.perf_counter", lambda: float(next(ticks)))
+    record = run_pipeline(session("a", "b"), judge(), FakeDistiller([GOOD]), relay_id="r", capture_version=1).record
+    assert [m["seconds"] for m in record.usage["stages"].values()] == [1.0] * 5
+
+
+def test_an_incremental_capture_with_nothing_new_still_reports_every_stage():
+    first = run_pipeline(session("a", "b"), judge(), FakeDistiller([GOOD]), relay_id="r", capture_version=1)
+    previous = Previous(record=first.record, evidence=first.evidence, state=first.state)
+    again = run_pipeline(session("a", "b"), judge(), FakeDistiller([]), relay_id="r", capture_version=2,
+                         previous=previous)
+    assert again.mode == "incremental"
+    assert list(again.record.usage["stages"]) == ["redact", "trim", "distill", "verify", "final_scan"]
+    assert again.record.usage["stages"]["distill"] == {"seconds": 0.0, "jev_requests": 0, "jev_tokens": 0}
