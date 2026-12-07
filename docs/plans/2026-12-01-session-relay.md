@@ -1027,3 +1027,12 @@ Changes from the tasks above, made while building:
 - Redaction: hits that partly overlap are no longer dropped; each leftover piece that looks random joins the hit it touches. Assignment values count from 4 characters. Any call or edit that names a sensitive file is dropped with its result (this covers Bash writes and Codex renames to `.env`), and search-result lines that start with a sensitive path are dropped.
 - Store: a publish replaces the stored handoff only for the same or a newer capture version, and concurrent first publishes of one session no longer collide.
 - `relay_publish` refuses when a newer capture of the session is running or failed.
+
+## Notes from the golden run (2026-12-06)
+
+- Golden fixtures: this Claude Code session (building Session Relay) and a Codex session (2026-10-19, the Page Siege browser-extension game), redacted with real Jev. Personal email addresses were replaced with `user@example.com`; the author name and `/Users/kdb` paths remain.
+- Grading uses a new `Judge.same_point` question (do two statements make the same point?) instead of `support`, which failed any statement that added detail. A claim matches at `SAME_POINT_AT = 0.5`.
+- The test has two bars: no replaced decision may appear (same_point below `SUPPORT_MIN`), and at least 60% of the expected decisions and dead ends must be found. The distiller words things differently on every run, so coverage is a quality bar, not all-or-nothing.
+- Distiller changes from the run: the prompt always records a replaced approach as a dead end, asks for complete coverage of the whole input, and the session is distilled in pieces of at most `CHUNK_TOKENS = 60_000` before merging. This session's coverage went from 27% to 80% at the final bars.
+- Cost of one full golden run: about 5.6M Jev tokens and 340k OpenAI input tokens, mostly from the 1,085-event Claude Code fixture.
+- Follow-ups seen while choosing fixtures: email addresses aren't redacted; older Codex rollouts count injected `# AGENTS.md instructions` and `# Context from my IDE setup` blocks as user messages; Codex approval-reviewer sessions look like normal sessions; Claude Code `<task-notification>` and slash-command lines count as user messages.

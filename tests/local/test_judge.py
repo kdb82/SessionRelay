@@ -372,3 +372,17 @@ def test_jev_error_propagates():
         judge.support("claim", [event(1, "x")])
     with pytest.raises(JevError):
         judge.replaced(decision, [event(2, "x")])
+
+
+def test_same_point_sends_exact_state_and_question():
+    fake = FakeJev(0.8)
+    assert Judge(fake).same_point("Use backoff for retries.", "Retries back off exponentially.") == 0.8
+    assert fake.requests == [(
+        {"a": "Use backoff for retries.", "b": "Retries back off exponentially."},
+        {"same": Question(
+            text="Do `a` and `b` state the same decision, approach or fact?",
+            true_when="Both describe the same choice, attempt or fact, even if one adds detail or reasons, "
+                      "or uses different words.",
+            false_when="They are about different choices, attempts or facts, or one contradicts the other.",
+        )},
+    )]

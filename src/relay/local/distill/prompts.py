@@ -9,7 +9,13 @@ The handoff is read by another AI coding agent, not a person, so be precise and 
 
 Rules:
 - Report the FINAL state of the session. When a later event replaces an earlier decision,
-  record the earlier one as a dead end (or leave it out) and record only the later decision.
+  record only the later decision, and record the earlier approach as a dead end with why it
+  was dropped.
+- Be complete: record every decision a teammate continuing the work would need, including how
+  the work was done and the main implementation choices, not only the final setup. Record
+  every approach that was tried and abandoned as a dead end.
+- Cover the whole input, from the first event to the last. A decision made early that no later
+  event replaced still holds and belongs in the handoff, however long ago it was made.
 - Every decision, dead end and finding must cite the event IDs that support it in `evidence`,
   using only IDs that appear in the input (for example "e0007"). Do not invent IDs.
 - Do not state anything the events don't show. Leave a list empty rather than guess.

@@ -1,0 +1,71 @@
+{
+  "fixture": "session.json",
+  "notes": "Codex session (2026-10-19) that built the Page Siege Chrome extension with workflow.py, then recovered from Chrome crash dialogs and a rejected extension folder. `text` is what the golden test checks; `where` lists the event IDs that support it, for a person checking the file.",
+  "decisions": [
+    {
+      "text": "The game is a Chrome extension with movement across page elements, several weapons, destructible holes and scoring.",
+      "where": [
+        "e0065",
+        "e0334"
+      ]
+    },
+    {
+      "text": "Damage scoring is changed so the same damaged area cannot earn points twice.",
+      "where": [
+        "e0157",
+        "e0180",
+        "e0305"
+      ]
+    },
+    {
+      "text": "Agents must not launch Chrome; they use automated Node checks and leave Chrome testing to the user.",
+      "where": [
+        "e0345",
+        "e0352"
+      ]
+    },
+    {
+      "text": "The loadable extension files move into a separate extension/ folder, which is what the user loads in Chrome.",
+      "where": [
+        "e0354",
+        "e0365",
+        "e0368"
+      ]
+    }
+  ],
+  "dead_ends": [
+    {
+      "text": "Verifying the game in headless Chrome was dropped: the injection probe did not start the extension, and the test launches crashed Chrome during macOS app registration.",
+      "where": [
+        "e0331",
+        "e0336",
+        "e0345"
+      ]
+    },
+    {
+      "text": "Loading the project's root folder in Chrome was dropped because Chrome rejected it.",
+      "where": [
+        "e0353",
+        "e0354"
+      ]
+    }
+  ],
+  "replaced_decisions": [
+    {
+      "text": "Verify rendered gameplay by launching headless Chrome.",
+      "replaced_by": "Never launch Chrome; use the Node smoke checks and leave Chrome to the user.",
+      "where": [
+        "e0314",
+        "e0345"
+      ]
+    },
+    {
+      "text": "Load the Browser-extension-harness project folder as the unpacked extension.",
+      "replaced_by": "Load the extension/ folder.",
+      "where": [
+        "e0334",
+        "e0368"
+      ]
+    }
+  ]
+}

@@ -4,6 +4,7 @@
   secret_probabilities  is an unclear token a credential? (spec §5.2, step 4)
   support               do a claim's cited events back it up? (spec §5.5)
   replaced              did a later event replace a decision? (spec §5.5)
+  same_point            do two statements make the same point? (the golden tests, plan Task 19)
 
 Jev answers judgments; the decisions (thresholds, what to keep or drop) are made by
 the callers in code. Each question asks for one judgment, phrased so "true" means yes.
@@ -22,6 +23,7 @@ KEEP_AT = 0.3             # trim keeps an event if any of its questions reaches 
 SECRET_CLEAR_BELOW = 0.3  # an unclear token is cleared only below this
 SUPPORT_MIN = 0.7         # a claim is supported at or above this
 REPLACED_AT = 0.5         # a decision counts as replaced at or above this
+SAME_POINT_AT = 0.5       # golden grading: a claim matches an expected one at or above this
 
 TOOL_OUTPUT_HEAD = 2_000  # characters Jev sees from each end of a long event
 TOOL_OUTPUT_TAIL = 2_000
@@ -140,6 +142,16 @@ class Judge:
             }
             highest = max(highest, self.jev.ask(state, {"replaced": question})["replaced"])
         return highest
+
+    def same_point(self, a: str, b: str) -> float:
+        """P(a and b state the same decision, approach or fact). Used to grade handoffs."""
+        question = Question(
+            text="Do `a` and `b` state the same decision, approach or fact?",
+            true_when="Both describe the same choice, attempt or fact, even if one adds detail or reasons, "
+                      "or uses different words.",
+            false_when="They are about different choices, attempts or facts, or one contradicts the other.",
+        )
+        return self.jev.ask({"a": a, "b": b}, {"same": question})["same"]
 
 
 # --- private -------------------------------------------------------------------

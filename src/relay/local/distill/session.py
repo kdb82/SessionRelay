@@ -16,6 +16,9 @@ from relay.local.distill import prompts
 from relay.local.distill.base import Distiller, DistillError, DistillRequest, Usage
 
 HEADROOM = 0.8  # use at most 80% of the model's input limit (plan decision D11)
+# A long session is distilled in pieces of at most this many tokens and then merged: the golden
+# runs showed one 200k-token input loses most of its early and middle decisions.
+CHUNK_TOKENS = 60_000
 
 _LIST_FOR_KIND = {"decision": "decisions", "dead_end": "dead_ends", "finding": "findings"}
 
@@ -35,7 +38,7 @@ def distill_session(events: list[Event], distiller: Distiller) -> tuple[Handoff,
     if not events:
         raise ValueError("no events to distill")
     usages: list[Usage] = []
-    budget = _budget(distiller, prompts.SESSION_SYSTEM)
+    budget = min(_budget(distiller, prompts.SESSION_SYSTEM), CHUNK_TOKENS)
     rendered = [prompts.render_event(e) for e in events]
 
     if sum(estimate_tokens(r) for r in rendered) <= budget:

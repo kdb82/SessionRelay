@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from datetime import UTC, datetime
 
@@ -115,7 +116,9 @@ def test_make_distiller_needs_a_key(tmp_path, monkeypatch):
 
 # --- sizing helpers: estimate_tokens is len // 3, so 3 * n characters are exactly n tokens ---
 
-MAX = 2_000  # max_input_tokens for the sized tests
+# max_input_tokens for the sized tests, chosen so the session budget is always 1,239 tokens
+# (and the merge budget a fixed amount less), whatever the prompts' length.
+MAX = math.ceil((1_239 + estimate_tokens(prompts.SESSION_SYSTEM)) / HEADROOM)
 LIMIT = int(MAX * HEADROOM)
 SESSION_BUDGET = LIMIT - estimate_tokens(prompts.SESSION_SYSTEM)
 LABEL_LEN = len(prompts.render_event(ev(1, "")))  # "[e0001 assistant_message]\n"
@@ -282,3 +285,22 @@ def test_make_distiller_anthropic_needs_its_key(tmp_path, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     with pytest.raises(DistillError, match="^ANTHROPIC_API_KEY is not set$"):
         make_distiller(Config(home=tmp_path, distiller_provider="anthropic"))
+
+
+def test_long_sessions_are_chunked_at_chunk_tokens_even_with_a_huge_model_limit():
+    from relay.local.distill.session import CHUNK_TOKENS
+
+    events = [sized(n, 1_900) for n in range(1, 41)]  # 76,000 tokens; rendered events cap near 2,000 each
+    fake = FakeDistiller([make_handoff()], max_input_tokens=10 * CHUNK_TOKENS)
+    distill_session(events, fake)
+    chunks = [r for r in fake.requests if r.system == prompts.SESSION_SYSTEM]
+    assert len(chunks) == 2
+    assert all(estimate_tokens(r.user) <= CHUNK_TOKENS for r in chunks)
+
+
+def test_session_within_chunk_tokens_takes_one_pass():
+    from relay.local.distill.session import CHUNK_TOKENS
+
+    fake = FakeDistiller([make_handoff()], max_input_tokens=10 * CHUNK_TOKENS)
+    distill_session([sized(n, 1_900) for n in range(1, 21)], fake)  # 38,000 tokens
+    assert len(fake.requests) == 1
