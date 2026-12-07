@@ -43,6 +43,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Full history: from a shallow clone git cannot tell that this push only moves "deploy" forward, and refuses it.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Mark this commit as ready to deploy
         run: git push origin "HEAD:refs/heads/deploy"
