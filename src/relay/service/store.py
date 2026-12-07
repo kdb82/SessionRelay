@@ -33,6 +33,7 @@ from relay.common.models import HandoffRecord, SearchResult
 from relay.service.embeddings import Embedder
 
 _FIRST_SENTENCE = re.compile(r"^(.+?[.!?])(\s|$)", re.DOTALL)
+_LIST_MARKER = re.compile(r"^(\d+[.)]|[-*\u2022])\s+")  # "1. ", "2) ", "- ": the start of a list item (plan D41)
 # text-embedding-3-small accepts 8,192 tokens per input (OpenAI embeddings guide, checked
 # 2026-12-07). Pieces are kept well under it, since the estimate runs low for dense text.
 EMBEDDING_INPUT_TOKENS = 5_000
@@ -159,8 +160,10 @@ class HandoffStore:
             conditions.append("id IN (SELECT handoff_id FROM handoff_files WHERE path = ANY(%s))")
             params.append(list(files))
         if repo:
-            conditions.append("repo_remote = %s")
-            params.append(repo)
+            # The whole remote, or its last parts: "name" and "owner/name" both find
+            # "github.com/owner/name", whatever the case (plan D42).
+            conditions.append("(lower(repo_remote) = lower(%s) OR right(lower(repo_remote), length(%s) + 1) = lower('/' || %s))")
+            params += [repo, repo, repo]
         where = "WHERE " + " AND ".join(conditions)
         limit = max(1, min(limit, 100))
 
@@ -327,8 +330,9 @@ def _weighted_mean(vectors: list[list[float]], weights: list[int]) -> list[float
 
 def _search_result(row: dict[str, Any]) -> SearchResult:
     record = HandoffRecord.model_validate(row["record"])
-    match = _FIRST_SENTENCE.match(record.handoff.summary.strip())
-    summary_line = match.group(1) if match else record.handoff.summary.strip()[:200]
+    summary = _LIST_MARKER.sub("", record.handoff.summary.strip())
+    match = _FIRST_SENTENCE.match(summary)
+    summary_line = match.group(1) if match else summary[:200]
     captured: datetime = row["captured_at"]
     return SearchResult(
         id=str(row["id"]),

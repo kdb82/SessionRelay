@@ -22,6 +22,7 @@ from contextvars import ContextVar
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel
 
@@ -74,8 +75,12 @@ def build_mcp_server(store: HandoffStore, current_member: Callable[[], Member]) 
         return render_search(store.search(current_member(), query, files, repo, limit))
 
     @server.tool(description=GET_HANDOFF_DESCRIPTION)
-    def get_handoff(id: str, include_unverified: bool = True) -> str:
-        return render_handoff(id, store.get(current_member(), id), include_unverified=include_unverified)
+    def get_handoff(id: str, include_unverified: bool = True, section: str | None = None, page: int = 1) -> str:
+        record = store.get(current_member(), id)
+        try:
+            return render_handoff(id, record, include_unverified=include_unverified, section=section, page=page)
+        except LookupError as error:  # a section or page the handoff does not have: tell the agent which exist
+            raise ToolError(str(error)) from error
 
     @server.tool(description=GET_EVIDENCE_DESCRIPTION)
     def get_evidence(handoff_id: str, event_ids: list[str]) -> str:

@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
+from mcp.server.mcpserver.exceptions import ToolError
 
 from relay.common.events import Event
 from relay.common.models import Finding, HandoffRecord, RepoInfo, SearchResult, SourceInfo, UnverifiedClaim
@@ -87,6 +88,19 @@ def test_mcp_get_handoff_is_wrapped(store):
     store.publish(ANA, make_record(), [])
     result = asyncio.run(build_mcp_server(store, lambda: ANA).call_tool("get_handoff", {"id": HANDOFF_ID}))
     assert result.content[0].text.startswith(HEADER)
+
+
+def test_mcp_get_handoff_reads_one_section_and_page(store):
+    weak = UnverifiedClaim(kind="finding", claim=Finding(fact="Maybe DNS", evidence=["e0007"]), reason="support", support=0.2)
+    store.publish(ANA, make_record().model_copy(update={"unverified": [weak]}), [])
+    server = build_mcp_server(store, lambda: ANA)
+    arguments = {"id": HANDOFF_ID, "section": "unverified", "page": 1}
+    text = asyncio.run(server.call_tool("get_handoff", arguments)).content[0].text
+    assert text.startswith(HEADER)
+    assert '{"section":"unverified","page":1,"pages":1,"items":[{"verified":false,"kind":"finding"' in text
+    # The agent is told which pages exist: a plain error would reach it with no text at all.
+    with pytest.raises(ToolError, match="get_handoff: section 'unverified' has 1 page; there is no page 2$"):
+        asyncio.run(server.call_tool("get_handoff", arguments | {"page": 2}))
 
 
 def test_mcp_get_handoff_shows_unverified_by_default(store):

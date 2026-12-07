@@ -228,6 +228,21 @@ def test_get_handoff_shows_unverified_by_default(store, tmp_path):
     assert "Maybe use gzip" not in call(server, "get_handoff", id=HANDOFF_ID, include_unverified=False)
 
 
+def test_get_handoff_reads_one_section_and_page(store, tmp_path):
+    server = make(store, tmp_path, client=StubClient(record("a" * 40, ("a.py", "b.py"))))
+    text = call(server, "get_handoff", id=HANDOFF_ID, section="files", page=1)
+    assert text.startswith(HEADER)
+    assert '{"section":"files","page":1,"pages":1,"items":[{"path":"a.py"' in text
+
+
+def test_get_handoff_names_the_sections_when_one_is_unknown(store, tmp_path):
+    server = make(store, tmp_path, client=StubClient(record("a" * 40, ("a.py",))))
+    with pytest.raises(ToolError, match="get_handoff: no section 'nope' in this handoff; it has: unverified, files$"):
+        call(server, "get_handoff", id=HANDOFF_ID, section="nope")
+    with pytest.raises(ToolError, match="get_handoff: section 'files' has 1 page; there is no page 2$"):
+        call(server, "get_handoff", id=HANDOFF_ID, section="files", page=2)
+
+
 def test_get_evidence_is_fenced_reference(store, tmp_path):
     client = StubClient()
     text = call(make(store, tmp_path, client=client), "get_evidence", handoff_id=HANDOFF_ID, event_ids=["e0001"])

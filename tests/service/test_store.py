@@ -154,6 +154,22 @@ def test_search_filters_by_repo(store: Scoped):
     assert [r.id for r in store.search("anything", None, "github.com/o/two")] == [wanted]
 
 
+@pytest.mark.parametrize(
+    "repo", ["SessionRelay", "sessionrelay", "owner/SessionRelay", "OWNER/sessionrelay", "GitHub.com/Owner/SessionRelay"]
+)
+def test_search_repo_filter_matches_the_end_of_the_remote_whatever_the_case(store: Scoped, repo: str):
+    store.publish(record("s1", remote="github.com/o/one"), [])
+    wanted = store.publish(record("s2", remote="github.com/Owner/SessionRelay"), [])
+    store.publish(record("s3", remote="github.com/Owner/NotSessionRelay"), [])
+    assert [r.id for r in store.search(None, None, repo)] == [wanted]
+
+
+@pytest.mark.parametrize("repo", ["Relay", "wner/SessionRelay", "SessionRela", "%", "github.com/Owner"])
+def test_search_repo_filter_matches_whole_path_parts_only(store: Scoped, repo: str):
+    store.publish(record("s1", remote="github.com/Owner/SessionRelay"), [])
+    assert store.search(None, None, repo) == []
+
+
 def test_search_without_query_is_newest_first(store: Scoped):
     old = store.publish(record("s1", minutes=0), [])
     new = store.publish(record("s2", minutes=5), [])
@@ -251,6 +267,31 @@ def test_one_line_longer_than_a_piece_is_split_and_none_of_it_dropped(store: Sco
 
 def test_summary_line_without_sentence_end_is_first_200_chars(store: Scoped):
     store.publish(record(summary="word " * 60), [])
+    assert store.search(None, None, None)[0].summary_line == ("word " * 60).strip()[:200]
+
+
+@pytest.mark.parametrize(
+    ("summary", "line"),
+    [
+        ("1. Built the relay. 2. Hosted it.", "Built the relay."),
+        ("1) Built the relay. Then more.", "Built the relay."),
+        ("12.  Built the relay.", "Built the relay."),
+        ("- Built the relay. Then more.", "Built the relay."),
+        ("* Built the relay!", "Built the relay!"),
+        ("\u2022 Built the relay.", "Built the relay."),
+        ("\n  1. Built the relay.\n2. Hosted it.", "Built the relay."),
+        ("3.5 seconds per call now. Then more.", "3.5 seconds per call now."),  # a number, not a list marker
+        ("1.5x faster.", "1.5x faster."),
+        ("-v prints more. Then more.", "-v prints more."),  # no space after the dash, so not a marker
+    ],
+)
+def test_summary_line_skips_a_list_marker_at_the_start(store: Scoped, summary: str, line: str):
+    store.publish(record(summary=summary), [])
+    assert store.search(None, None, None)[0].summary_line == line
+
+
+def test_summary_line_of_a_list_without_sentence_end_is_first_200_chars_after_the_marker(store: Scoped):
+    store.publish(record(summary="1. " + "word " * 60), [])
     assert store.search(None, None, None)[0].summary_line == ("word " * 60).strip()[:200]
 
 

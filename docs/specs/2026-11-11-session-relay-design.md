@@ -223,7 +223,7 @@ Keep the schema to features both providers' structured output accept: strings, l
 | `relay_publish(session_id)` | Publishes a local-only handoff. |
 | `relay_unpublish(session_id)` | Removes a handoff from the shared service. |
 | `search_handoffs(query?, files?, repo?, limit)` | Returns title, goal, status, a one-line summary, author, date and score. Combines meaning-based search with exact file and repo filters. |
-| `get_handoff(id, include_unverified=True)` | *Changed 2026-12-07 (plan D30): the default was `False`.* Returns the full handoff with every decision, dead end and finding labelled verified or not, plus a freshness note: how many of its files changed between the recorded commit and the current checkout (computed locally with git when the repo matches). |
+| `get_handoff(id, include_unverified=True)` | *Changed 2026-12-07 (plan D30): the default was `False`.* Returns the full handoff with every decision, dead end and finding labelled verified or not, plus a freshness note: how many of its files changed between the recorded commit and the current checkout (computed locally with git when the repo matches). *Changed 2026-12-07 (plan D40): a handoff too long for one response comes as an overview that lists its sections, and `section` with `page` reads each one.* |
 | `get_evidence(handoff_id, event_ids)` | Returns the redacted, length-capped transcript excerpts behind a claim. |
 
 Tool descriptions are the main way agents learn when to use each tool. They need deliberate writing and testing.
