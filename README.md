@@ -57,6 +57,14 @@ Register the MCP server for all your projects:
 claude mcp add --scope user --transport stdio relay -- relay-mcp --tool claude_code
 ```
 
+The Claude desktop app does not start from your shell, so the server it starts gets none of the variables from step 3 and falls back to `http://localhost:8787`. If you use the desktop app, register the server through your shell instead, so it loads your profile first (shown for zsh, with the variables exported in `~/.zshrc`):
+
+```bash
+claude mcp add --scope user --transport stdio relay -- zsh -ic "exec relay-mcp --tool claude_code"
+```
+
+This stores no key or token in Claude Code's settings. Your profile must print nothing when it loads, or the output breaks the connection.
+
 Add the hooks to `~/.claude/settings.json`, using the path from `which relay-hook`:
 
 ```json
