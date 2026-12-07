@@ -1,12 +1,12 @@
 """Turning a session's events into one Handoff, whatever its length (spec §5.4).
 
-  distill_session  one call when the events fit the model; otherwise one call per
-                   chunk, then merge calls until one handoff is left
-  rewrite_claim    rewrite a single failed claim from its cited events (verification's retry)
-  make_distiller   the provider the config picks
+  distill_session    one call when the events fit one piece; otherwise each part is distilled
+                     on its own, all at once, and one call writes the session-wide fields
+  distill_increment  continue a handoff with the events that came after it
+  rewrite_claim      rewrite a single failed claim from its cited events (verification's retry)
+  make_distiller     the provider the config picks
 """
 
-import json
 import os
 
 from relay.common.events import Event, estimate_tokens
@@ -14,15 +14,17 @@ from relay.common.models import ClaimKind, DeadEnd, Decision, Finding, Handoff
 from relay.local.config import Config
 from relay.local.distill import prompts
 from relay.local.distill.base import Distiller, DistillError, DistillRequest, Usage
+from relay.local.parallel import run_all
 
 HEADROOM = 0.8  # use at most 80% of the model's input limit (plan decision D11)
-# A long session is distilled in pieces of at most this many tokens and then merged: the golden
-# runs showed one 200k-token input loses most of its early and middle decisions.
+# A long session is distilled in pieces of at most this many tokens: the golden runs showed one
+# 200k-token input loses most of its early and middle decisions.
 CHUNK_TOKENS = 60_000
 
 _MIN_INCREMENT_TOKENS = 4_000  # room left for new events even when the handoff so far is large
 
 _LIST_FOR_KIND = {"decision": "decisions", "dead_end": "dead_ends", "finding": "findings"}
+_GROWING_LISTS = ("files", "commands", "constraints", "gotchas", "references")  # merged by code, never rewritten
 
 
 def make_distiller(config: Config) -> Distiller:
@@ -37,26 +39,42 @@ def make_distiller(config: Config) -> Distiller:
 
 
 def distill_session(events: list[Event], distiller: Distiller) -> tuple[Handoff, list[Usage]]:
+    """The handoff for a whole session.
+
+    A session too long for one call is read in parts. Each part is distilled on its own, all of
+    them at the same time, and its claims stay as it wrote them: no call rewrites the parts'
+    claims into one list, because that merge condensed them and lost specific facts (plan D31).
+    Code joins the claims in session order and merges the lists that only grow. One last call
+    writes the session-wide fields (title, goal, status, summary, next step, open tasks and
+    questions) from the parts' own, so they describe the whole session (plan D37).
+    """
     if not events:
         raise ValueError("no events to distill")
-    usages: list[Usage] = []
     budget = min(_budget(distiller, prompts.SESSION_SYSTEM), CHUNK_TOKENS)
     rendered = [prompts.render_event(e) for e in events]
+    fits = sum(estimate_tokens(r) for r in rendered) <= budget
+    pieces = [rendered] if fits else _chunks(rendered, budget - 100)  # 100 tokens for each part's note
+    if len(pieces) == 1:
+        usages: list[Usage] = []
+        return _call(distiller, prompts.SESSION_SYSTEM, "\n\n".join(pieces[0]), usages), usages
 
-    if sum(estimate_tokens(r) for r in rendered) <= budget:
-        return _call(distiller, prompts.SESSION_SYSTEM, "\n\n".join(rendered), usages), usages
-
-    chunks = _chunks(rendered, budget - 100)
-    partials = [
-        _call(
-            distiller,
-            prompts.SESSION_SYSTEM,
-            prompts.CHUNK_NOTE.format(part=i + 1, total=len(chunks)) + "\n\n" + "\n\n".join(chunk),
-            usages,
+    requests = [
+        DistillRequest(
+            system=prompts.SESSION_SYSTEM,
+            user=prompts.PART_NOTE.format(part=n, parts=len(pieces)) + "\n\n" + "\n\n".join(piece),
         )
-        for i, chunk in enumerate(chunks)
+        for n, piece in enumerate(pieces, start=1)
     ]
-    return _merge(partials, distiller, usages), usages
+    results = run_all([lambda request=request: distiller.distill(request) for request in requests])
+    parts = [result.handoff for result in results]
+    overview = distiller.distill(DistillRequest(system=prompts.OVERVIEW_SYSTEM, user=prompts.render_parts(parts)))
+
+    lists = parts[0]
+    for part in parts[1:]:
+        lists = _carry_lists(lists, part)
+    kept = {name: [claim for part in parts for claim in getattr(part, name)] for name in _LIST_FOR_KIND.values()}
+    kept |= {name: getattr(lists, name) for name in _GROWING_LISTS}
+    return overview.handoff.model_copy(update=kept), [result.usage for result in results] + [overview.usage]
 
 
 def distill_increment(
@@ -69,7 +87,8 @@ def distill_increment(
     session: the model updates the summary, status and open items, and code merges the lists
     that only grow (files, commands, constraints, gotchas, references), so nothing recorded
     earlier is lost. A large batch of events is taken in pieces, each seeing the claims the
-    earlier pieces added.
+    earlier pieces added. The model is shown the handoff so far in short form
+    (`prompts.render_so_far`), limited to half of a piece, so the events always have room.
     """
     if not new_events:
         raise ValueError("no new events to distill")
@@ -83,10 +102,12 @@ def distill_increment(
     taken = 0
     while taken < len(rendered):
         # Sized from the handoff as it stands now: earlier pieces may have added claims to it.
-        budget = max(room - estimate_tokens(_handoff_json(so_far)) - 200, _MIN_INCREMENT_TOKENS)
+        # It is shown in short form and never takes more than half the piece (plan D34).
+        shown = prompts.render_so_far(so_far, room // 2)
+        budget = max(room - estimate_tokens(shown) - 200, _MIN_INCREMENT_TOKENS)
         chunk = _chunks(rendered[taken:], budget)[0]
         taken += len(chunk)
-        user = f"Handoff so far:\n{_handoff_json(so_far)}\n\nNew events:\n\n" + "\n\n".join(chunk)
+        user = f"Handoff so far:\n{shown}\n\nNew events:\n\n" + "\n\n".join(chunk)
         update = _call(distiller, prompts.INCREMENT_SYSTEM, user, usages)
         session_fields = _carry_lists(session_fields, update)
         for name in added:
@@ -149,25 +170,6 @@ def _chunks(rendered: list[str], budget: int) -> list[list[str]]:
     return chunks
 
 
-def _merge(partials: list[Handoff], distiller: Distiller, usages: list[Usage]) -> Handoff:
-    """Merge partial handoffs in rounds until one is left, keeping session order."""
-    budget = _budget(distiller, prompts.MERGE_SYSTEM) - 100
-    while len(partials) > 1:
-        groups = _chunks([_partial_json(i, p) for i, p in enumerate(partials)], budget)
-        if len(groups) == len(partials) and len(groups) > 1:
-            groups = [groups[i:i + 2] for i in range(0, len(groups), 2)]  # always make progress
-            groups = [[text for chunk in pair for text in chunk] for pair in groups]
-        partials = [
-            _call(distiller, prompts.MERGE_SYSTEM, "Partial handoffs, in session order:\n\n" + "\n\n".join(g), usages)
-            for g in groups
-        ]
-    return partials[0]
-
-
-def _handoff_json(handoff: Handoff) -> str:
-    return json.dumps(handoff.model_dump(mode="json"), ensure_ascii=False)
-
-
 def _carry_lists(earlier: Handoff, update: Handoff) -> Handoff:
     """The update's session-wide fields, with the lists that only grow merged in code: an entry
     for the same file or command is replaced by the newer one, and nothing else is dropped."""
@@ -182,7 +184,3 @@ def _carry_lists(earlier: Handoff, update: Handoff) -> Handoff:
         "gotchas": by_key(earlier.gotchas, update.gotchas, lambda x: x),
         "references": by_key(earlier.references, update.references, lambda x: x),
     })
-
-
-def _partial_json(index: int, handoff: Handoff) -> str:
-    return f"Part {index + 1}:\n" + json.dumps(handoff.model_dump(mode="json"), ensure_ascii=False)
