@@ -379,3 +379,15 @@ def test_large_increment_is_taken_in_pieces_and_later_pieces_see_earlier_claims(
 def test_increment_with_no_events_is_an_error():
     with pytest.raises(ValueError, match="no new events"):
         distill_increment(SO_FAR, [], FakeDistiller([make_handoff()]))
+
+
+def test_each_increment_piece_is_sized_from_the_handoff_as_it_stands_then():
+    """Earlier pieces add claims, so later pieces are shown a larger handoff and get less room."""
+    grown = make_handoff(decisions=[Decision(what="x" * 30_000, why="w", evidence=["e0001"])])  # about 10,000 tokens
+    fake = FakeDistiller([grown], max_input_tokens=200_000)
+    distill_increment(SO_FAR, [sized(n, 1_900) for n in range(1, 81)], fake)   # 152,000 tokens of new events
+    from relay.local.distill.session import CHUNK_TOKENS
+    sizes = [estimate_tokens(r.system + r.user) for r in fake.requests]
+    # CHUNK_TOKENS bounds the handoff plus the events; the system prompt comes on top.
+    assert len(sizes) > 3 and max(sizes) <= CHUNK_TOKENS + estimate_tokens(prompts.INCREMENT_SYSTEM)
+    assert sum(len(ids_in(r.user.split("New events:")[1])) for r in fake.requests) == 80

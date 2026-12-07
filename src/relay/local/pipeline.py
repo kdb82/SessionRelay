@@ -29,6 +29,7 @@ from relay.local.verify import Verified, verify_increment
 from relay.local.verify import verify as verify_claims
 
 NOTHING_TO_HAND_OFF = "nothing to hand off"
+_BLOCKED = "final scan blocked publish"
 
 
 PIPELINE_VERSION = 1  # raise when redaction rules, trimming or event IDs change, so old checkpoints are not reused
@@ -63,11 +64,25 @@ def run_pipeline(
 ) -> PipelineResult:
     if not session.events:
         return _failed(NOTHING_TO_HAND_OFF)
+    result = _run(session, judge, distiller, relay_id, capture_version, previous, may_continue=True)
+    if result.mode == "incremental" and result.failure and result.failure.startswith(_BLOCKED):
+        # Evidence kept from the earlier capture no longer passes today's rules. Start over,
+        # so everything is redacted again; a capture must not stay stuck on old evidence.
+        result = _run(session, judge, distiller, relay_id, capture_version, previous, may_continue=False)
+    return result
+
+
+def _run(
+    session: CapturedSession, judge: Judge, distiller: Distiller, relay_id: str, capture_version: int,
+    previous: Previous | None, *, may_continue: bool,
+) -> PipelineResult:
     jev_requests, jev_tokens = judge.jev.requests_made, judge.jev.tokens_used
-    base = previous if previous is not None and _continues(previous.state, session.events) else None
+    same_rules = previous is not None and previous.state.pipeline_version == PIPELINE_VERSION
+    base = previous if may_continue and same_rules and _continues(previous.state, session.events) else None
 
     try:
-        redaction = redact(session.events, judge, known=base.state.verdicts if base else None)
+        # Verdicts are keyed by the token's hash, so they hold even when the capture starts over.
+        redaction = redact(session.events, judge, known=previous.state.verdicts if same_rules else None)
         if base is None:
             kept = judge.trim(redaction.events)
             if not kept:
@@ -118,7 +133,8 @@ def run_pipeline(
 
     problems = final_scan(record, kept, redaction.clearance)
     if problems:
-        return _failed("final scan blocked publish: " + "; ".join(problems))
+        blocked = _failed(_BLOCKED + ": " + "; ".join(problems))
+        return blocked.model_copy(update={"mode": "full" if base is None else "incremental"})
     state = CaptureState(
         pipeline_version=PIPELINE_VERSION, events_seen=len(session.events),
         events_hash=_events_hash(session.events), verdicts=redaction.verdicts,
@@ -129,11 +145,7 @@ def run_pipeline(
 
 def _continues(state: CaptureState, events: list[Event]) -> bool:
     """Whether `events` still begins with exactly the events the earlier capture covered."""
-    return (
-        state.pipeline_version == PIPELINE_VERSION
-        and state.events_seen <= len(events)
-        and _events_hash(events[:state.events_seen]) == state.events_hash
-    )
+    return state.events_seen <= len(events) and _events_hash(events[:state.events_seen]) == state.events_hash
 
 
 def _events_hash(events: list[Event]) -> str:

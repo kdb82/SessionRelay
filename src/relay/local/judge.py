@@ -4,6 +4,7 @@
   secret_probabilities  is an unclear token a credential? (spec §5.2, step 4)
   support               do a claim's cited events back it up? (spec §5.5)
   replaced              did a later event replace a decision? (spec §5.5)
+  outdated              did later events show an earlier claim is wrong? (plan D20)
   same_point            do two statements make the same point? (the golden tests, plan Task 19)
 
 Jev answers judgments; the decisions (thresholds, what to keep or drop) are made by
@@ -32,6 +33,8 @@ TOOL_OUTPUT_TAIL = 2_000
 _STATE_BUDGET = MAX_QUESTION_TOKENS * 3 // 4
 _REQUEST_BUDGET = MAX_REQUEST_TOKENS * 3 // 4
 _EVENTS_PER_TRIM_REQUEST = 100
+_CLAIMS_BUDGET = 4_000    # tokens of earlier claims shown beside each window of events in `outdated`
+_CLAIMS_PER_REQUEST = 40
 
 _SESSION_NOTE = (
     "Each entry is one step of a coding session between a person and an AI coding agent: "
@@ -141,6 +144,30 @@ class Judge:
                 "later_events": [_event_view(e) | {"id": e.id} for e in window],
             }
             highest = max(highest, self.jev.ask(state, {"replaced": question})["replaced"])
+        return highest
+
+    def outdated(self, claims: list[str], later: list[Event]) -> list[float]:
+        """P(a later event shows the claim is wrong or no longer true), one per claim, in order.
+        Every claim is asked about every window of later events; the highest answer wins."""
+        highest = [0.0] * len(claims)
+        if not claims or not later:
+            return highest
+        numbered = list(enumerate(claims))
+        for window in _batches(later, _event_view, _STATE_BUDGET - _CLAIMS_BUDGET, 200):
+            events = [_event_view(e) | {"id": e.id} for e in window]
+            for batch in _batches(numbered, lambda item: item[1], _CLAIMS_BUDGET, _CLAIMS_PER_REQUEST):
+                state = {"about": _SESSION_NOTE, "claims": {f"c{i}": text for i, text in batch}, "later_events": events}
+                questions = {
+                    f"out{i}": Question(
+                        text=f"Does any event in `later_events` show that `claims.c{i}` is wrong or no longer true?",
+                        true_when="A later event contradicts the claim, reverses it, or shows it was a mistake.",
+                        false_when="Later events agree with the claim, build on it, or have nothing to do with it.",
+                    )
+                    for i, _ in batch
+                }
+                answers = self.jev.ask(state, questions)
+                for i, _ in batch:
+                    highest[i] = max(highest[i], answers[f"out{i}"])
         return highest
 
     def same_point(self, a: str, b: str) -> float:

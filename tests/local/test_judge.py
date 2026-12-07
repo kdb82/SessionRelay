@@ -5,7 +5,7 @@ import pytest
 
 from relay.common.events import Event, estimate_tokens
 from relay.common.models import Decision
-from relay.local.jev import MAX_REQUEST_TOKENS, JevError, Question
+from relay.local.jev import MAX_QUESTION_TOKENS, MAX_REQUEST_TOKENS, JevError, Question
 from relay.local.judge import _REQUEST_BUDGET, _STATE_BUDGET, KEEP_AT, Judge, MaskedCandidate
 from tests.fakes import FakeJev
 
@@ -386,3 +386,46 @@ def test_same_point_sends_exact_state_and_question():
             false_when="They are about different choices, attempts or facts, or one contradicts the other.",
         )},
     )]
+
+
+# --- outdated: did later events contradict earlier claims? (plan D20) -----------------
+
+def test_outdated_sends_exact_state_and_one_question_per_claim():
+    fake = FakeJev(lambda state, qid, q: 0.9 if qid == "out1" else 0.2)
+    answers = Judge(fake).outdated(["Finding: 503s come from the load balancer", "Finding: the pool is too small"],
+                                   [event(7, "the load balancer was fine; the pool was the cause")])
+    assert answers == [0.2, 0.9]
+    assert fake.requests == [(
+        {
+            "about": SESSION_NOTE,
+            "claims": {"c0": "Finding: 503s come from the load balancer", "c1": "Finding: the pool is too small"},
+            "later_events": [{"kind": "assistant_message", "text": "the load balancer was fine; the pool was the cause",
+                              "id": "e0007"}],
+        },
+        {f"out{i}": Question(
+            text=f"Does any event in `later_events` show that `claims.c{i}` is wrong or no longer true?",
+            true_when="A later event contradicts the claim, reverses it, or shows it was a mistake.",
+            false_when="Later events agree with the claim, build on it, or have nothing to do with it.",
+        ) for i in (0, 1)},
+    )]
+
+
+def test_outdated_with_nothing_to_ask_makes_no_request():
+    fake = FakeJev(0.9)
+    assert Judge(fake).outdated([], [event(1, "x")]) == []
+    assert Judge(fake).outdated(["Finding: f"], []) == [0.0]
+    assert fake.requests == []
+
+
+def test_outdated_takes_the_highest_answer_across_windows_and_claim_batches():
+    later = [event_of_view_tokens(n, 1_000) for n in range(1, 31)]               # 30,000 tokens: more than one window
+    claims = [f"Finding: {'detail ' * 200}{n}" for n in range(60)]                # more than one batch of claims
+
+    def answer(state, qid, q):
+        return 0.8 if qid == "out41" and any(e["id"] == "e0030" for e in state["later_events"]) else 0.1
+
+    fake = FakeJev(answer)
+    answers = Judge(fake).outdated(claims, later)
+    assert answers[41] == 0.8 and sorted(set(answers)) == [0.1, 0.8] and len(answers) == 60
+    assert len(fake.requests) > 2
+    assert all(estimate_tokens(json.dumps(state)) <= MAX_QUESTION_TOKENS - 500 for state, _ in fake.requests)

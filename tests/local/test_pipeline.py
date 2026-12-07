@@ -24,7 +24,7 @@ def session(*texts: str) -> CapturedSession:
 
 
 def judge(answer=None) -> Judge:
-    return Judge(FakeJev(answer or (lambda state, qid, q: 0.1 if qid == "replaced" else 0.9)))
+    return Judge(FakeJev(answer or (lambda state, qid, q: 0.1 if qid == "replaced" or qid.startswith("out") else 0.9)))
 
 
 GOOD = make_handoff(
@@ -94,7 +94,7 @@ def test_distiller_echoing_a_new_token_blocks_publish():
 
 
 def test_usage_reports_totals_and_jev_deltas():
-    fake = FakeJev(lambda state, qid, q: 0.1 if qid == "replaced" else 0.9)
+    fake = FakeJev(lambda state, qid, q: 0.1 if qid == "replaced" or qid.startswith("out") else 0.9)
     fake.requests_made, fake.tokens_used = 5, 100  # earlier captures with the same Jev
     distiller = FakeDistiller([GOOD])
     record = run_pipeline(session("a", "b"), Judge(fake), distiller, relay_id="r", capture_version=1).record
@@ -178,7 +178,7 @@ def first_capture(*texts: str) -> Previous:
 
 
 def continue_capture(previous: Previous, texts=FIRST_TEXTS + MORE_TEXTS, answer=None, handoffs=(ADDED,)):
-    fake_jev = FakeJev(answer or (lambda state, qid, q: 0.1 if qid == "replaced" else 0.9))
+    fake_jev = FakeJev(answer or (lambda state, qid, q: 0.1 if qid == "replaced" or qid.startswith("out") else 0.9))
     distiller = FakeDistiller(list(handoffs))
     result = run_pipeline(session(*texts), Judge(fake_jev), distiller, relay_id="r", capture_version=2, previous=previous)
     return result, fake_jev, distiller
@@ -223,7 +223,7 @@ def test_earlier_decision_replaced_by_new_events_is_dropped_and_noted():
     def answer(state, qid, q):
         if qid == "replaced":
             return 0.9 if state["decision"]["what"] == "Use backoff" else 0.1
-        return 0.9
+        return 0.1 if qid.startswith("out") else 0.9
 
     result, _, _ = continue_capture(first_capture(), answer=answer, handoffs=(update,))
     assert [d.what for d in result.record.handoff.decisions] == ["Add jitter"]
@@ -275,3 +275,42 @@ def test_secret_verdicts_carry_over_so_jev_is_not_asked_twice():
     secret_questions = [qid for _, questions in fake_jev.requests for qid in questions if qid.startswith("c")]
     assert secret_questions == [] and result.failure is None
     assert result.state.verdicts == previous.state.verdicts != {}
+
+
+# --- fixes from the incremental-capture review -----------------------------------------
+
+def test_incremental_capture_blocked_by_the_final_scan_starts_over(monkeypatch):
+    """Evidence kept from the earlier capture holds something today's rules reject."""
+    monkeypatch.setenv("HOME", "/Users/ana")
+    previous = first_capture()
+    stale = previous.evidence[0].model_copy(update={"text": "saw 503s in /Users/ana/logs"})
+    previous = previous.model_copy(update={"evidence": [stale] + previous.evidence[1:]})
+    whole = make_handoff(decisions=[Decision(what="Whole session", why="w", evidence=["e0001"])])
+    result, fake_jev, distiller = continue_capture(previous, handoffs=(ADDED, whole))
+    assert (result.failure, result.mode) == (None, "full")
+    assert [r.system for r in distiller.requests] == [prompts.INCREMENT_SYSTEM, prompts.SESSION_SYSTEM]
+    assert [d.what for d in result.record.handoff.decisions] == ["Whole session"]
+    assert "/Users/ana" not in " ".join(e.text for e in result.evidence)
+
+
+def test_full_capture_still_fails_when_the_final_scan_blocks_it():
+    leaked = make_handoff(summary="Key " + KEY, decisions=[Decision(what="d", why="w", evidence=["e0001"])])
+    result = run_pipeline(session("a", "b"), judge(), FakeDistiller([leaked]), relay_id="r", capture_version=1)
+    assert result.record is None and result.failure.startswith("final scan blocked publish")
+
+
+def test_starting_over_still_reuses_secret_verdicts():
+    token = "qX7v" + "Lp2Nw9Rt" * 4
+    previous = first_capture(f"request id {token}", "chose backoff")
+    result, fake_jev, _ = continue_capture(previous, texts=(f"changed start, id {token}", "chose backoff") + MORE_TEXTS)
+    assert result.mode == "full"
+    assert [qid for _, questions in fake_jev.requests for qid in questions if qid.startswith("c")] == []
+
+
+def test_verdicts_from_another_pipeline_version_are_not_reused():
+    token = "qX7v" + "Lp2Nw9Rt" * 4
+    previous = first_capture(f"request id {token}", "chose backoff")
+    previous = previous.model_copy(update={"state": previous.state.model_copy(update={"pipeline_version": 0})})
+    result, fake_jev, _ = continue_capture(previous, texts=(f"request id {token}", "chose backoff"))
+    assert result.mode == "full"
+    assert [qid for _, questions in fake_jev.requests for qid in questions if qid.startswith("c")] == ["c0"]

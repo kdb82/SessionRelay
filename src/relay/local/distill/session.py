@@ -80,7 +80,12 @@ def distill_increment(
 
     rendered = [prompts.render_event(e) for e in new_events]
     room = min(_budget(distiller, prompts.INCREMENT_SYSTEM), CHUNK_TOKENS)
-    for chunk in _chunks(rendered, max(room - estimate_tokens(_handoff_json(previous)) - 200, _MIN_INCREMENT_TOKENS)):
+    taken = 0
+    while taken < len(rendered):
+        # Sized from the handoff as it stands now: earlier pieces may have added claims to it.
+        budget = max(room - estimate_tokens(_handoff_json(so_far)) - 200, _MIN_INCREMENT_TOKENS)
+        chunk = _chunks(rendered[taken:], budget)[0]
+        taken += len(chunk)
         user = f"Handoff so far:\n{_handoff_json(so_far)}\n\nNew events:\n\n" + "\n\n".join(chunk)
         update = _call(distiller, prompts.INCREMENT_SYSTEM, user, usages)
         session_fields = _carry_lists(session_fields, update)

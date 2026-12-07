@@ -235,3 +235,25 @@ def test_store_made_before_checkpoints_is_upgraded(tmp_path: Path):
     capture = upgraded.begin_capture("abc", local=True)
     upgraded.finish_capture(capture.id, "done", record=make_record(), evidence=[], state="{}")
     assert (capture.version, upgraded.checkpoint("abc")[2]) == (2, "{}")
+
+
+def test_two_processes_upgrading_an_old_store_at_once_both_succeed(tmp_path: Path, monkeypatch):
+    import sqlite3
+
+    home = tmp_path / "old-home"
+    home.mkdir()
+    with sqlite3.connect(home / "state.sqlite") as db:
+        db.executescript("""
+            CREATE TABLE sessions (session_id TEXT PRIMARY KEY, tool TEXT NOT NULL, transcript_path TEXT NOT NULL,
+                                   cwd TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'manual');
+            CREATE TABLE captures (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, version INTEGER NOT NULL,
+                                   local INTEGER NOT NULL, status TEXT NOT NULL, reason TEXT, handoff_id TEXT,
+                                   record_json TEXT, evidence_json TEXT, UNIQUE (session_id, version));
+        """)
+    # The other process adds the column after this one has looked and before it adds it.
+    import relay.local.sessions as sessions_module
+
+    monkeypatch.setattr(sessions_module, "_has_state_column", lambda db: (
+        db.execute("ALTER TABLE captures ADD COLUMN state_json TEXT"), False)[1])
+    store = SessionStore(home)
+    assert store.checkpoint("abc") is None

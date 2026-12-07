@@ -10,10 +10,12 @@ NOW = datetime(2026, 12, 1, tzinfo=UTC)
 KEPT = [Event(id=f"e{n:04d}", kind="assistant_message", timestamp=NOW, text=f"step {n}") for n in range(1, 9)]
 
 
-def jev(support: float = 0.9, replaced: float = 0.1, calls: list | None = None) -> Judge:
+def jev(support: float = 0.9, replaced: float = 0.1, calls: list | None = None, outdated: float = 0.1) -> Judge:
     def answer(state, qid, question):
         if calls is not None:
             calls.append((qid, state))
+        if qid.startswith("out"):
+            return outdated
         return replaced if qid == "replaced" else support
     return Judge(FakeJev(answer))
 
@@ -162,7 +164,8 @@ def test_earlier_claims_pass_through_untouched_without_a_support_call():
         [OLD_DECISION], [OLD_DEAD_END], [OLD_FINDING])
     assert (result.handoff.title, result.handoff.summary) == ("Now", "More happened.")
     assert result.claim_confidence == {"decision:0": 0.95, "dead_end:0": 0.85, "finding:0": 0.75}
-    assert [qid for qid, _ in calls] == ["replaced"]  # only: did a new event replace the earlier decision?
+    assert [qid for qid, _ in calls if qid == "supported"] == []  # earlier claims are not re-checked for support
+    assert [qid for qid, _ in calls] == ["replaced", "out0", "out1"]  # only: did a new event overturn an earlier claim?
     assert [e["id"] for e in calls[0][1]["later_events"]] == ["e0006", "e0007", "e0008"]
 
 
@@ -205,3 +208,53 @@ def test_no_new_kept_events_asks_jev_nothing():
     calls: list = []
     result = verify_increment(previous_record(), make_handoff(), KEPT[:5], [], jev(calls=calls), FakeDistiller([]))
     assert calls == [] and result.handoff.decisions == [OLD_DECISION]
+
+
+# --- fixes from the incremental-capture review -----------------------------------------
+
+def outdated_jev(wrong: set[str], calls: list | None = None) -> Judge:
+    """Supports everything, replaces nothing, and says the named earlier claims are now wrong."""
+    def answer(state, qid, question):
+        if calls is not None:
+            calls.append((qid, state))
+        if qid.startswith("out"):
+            return 0.9 if any(text in state["claims"]["c" + qid[3:]] for text in wrong) else 0.1
+        return 0.1 if qid == "replaced" else 0.9
+    return Judge(FakeJev(answer))
+
+
+def test_earlier_finding_contradicted_by_a_new_event_is_removed():
+    result = verify_increment(previous_record(), make_handoff(), KEPT, NEW_KEPT, outdated_jev({"503 under load"}), FakeDistiller([]))
+    assert result.handoff.findings == []
+    assert result.handoff.dead_ends == [OLD_DEAD_END] and result.handoff.decisions == [OLD_DECISION]
+    assert result.diagnostics == ["removed a finding a later event contradicted: 503 under load"]
+    assert result.claim_confidence == {"decision:0": 0.95, "dead_end:0": 0.85}
+
+
+def test_earlier_dead_end_that_new_events_revive_is_removed():
+    result = verify_increment(previous_record(), make_handoff(), KEPT, NEW_KEPT, outdated_jev({"Cron retry"}), FakeDistiller([]))
+    assert result.handoff.dead_ends == [] and result.handoff.findings == [OLD_FINDING]
+    assert result.diagnostics == ["removed a dead end a later event contradicted: Cron retry"]
+
+
+def test_earlier_findings_and_dead_ends_are_checked_in_one_request_against_the_new_events():
+    calls: list = []
+    verify_increment(previous_record(), make_handoff(), KEPT, NEW_KEPT, outdated_jev(set(), calls), FakeDistiller([]))
+    claim_requests = [state for qid, state in calls if "claims" in state]
+    assert len({id(s) for s in claim_requests}) == 1
+    assert sorted(claim_requests[0]["claims"].values()) == [
+        "Finding: 503 under load", "Tried and dropped: Cron retry. Why it was dropped: Too slow"]
+    assert [e["id"] for e in claim_requests[0]["later_events"]] == ["e0006", "e0007", "e0008"]
+
+
+def test_claim_repeated_from_an_earlier_capture_is_not_added_again():
+    calls: list = []
+    again = Decision(what="use  Backoff", why="Load", evidence=["e0007"])            # same words, new citation
+    failed_before = Finding(fact="Maybe DNS", evidence=["e0007"])                     # was unverified earlier
+    fresh = Finding(fact="Jitter spreads retries", evidence=["e0008"])
+    update = make_handoff(decisions=[again], findings=[OLD_FINDING, failed_before, fresh, fresh])
+    result = verify_increment(previous_record(), update, KEPT, NEW_KEPT, outdated_jev(set(), calls), FakeDistiller([]))
+    assert result.handoff.decisions == [OLD_DECISION]
+    assert result.handoff.findings == [OLD_FINDING, fresh]
+    assert [u.claim for u in result.unverified] == [OLD_UNVERIFIED.claim]
+    assert [state["claim"] for qid, state in calls if qid == "supported"] == ["Finding: Jitter spreads retries"]

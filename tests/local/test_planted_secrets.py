@@ -99,7 +99,7 @@ def test_no_planted_secret_leaves_the_machine(tool: str, tmp_path: Path):
     all_text = " ".join(e.text for e in session.events)
     assert all(value in all_text for value in SECRETS.values()), "every secret must be planted in the transcript"
 
-    jev = FakeJev(lambda state, qid, q: 0.1 if qid == "replaced" else 0.9)
+    jev = FakeJev(lambda state, qid, q: 0.1 if qid == "replaced" or qid.startswith("out") else 0.9)
     distiller = FakeDistiller(lambda request: make_handoff(
         decisions=[Decision(what="Use the client", why="Needed", evidence=["e0001"])]))
     result = run_pipeline(session, Judge(jev), distiller, relay_id="r" * 32, capture_version=1)
@@ -126,7 +126,7 @@ def test_no_planted_secret_leaves_the_machine_across_two_captures(tool: str, see
     early = whole.model_copy(update={"events": whole.events[:seen_first]})
 
     def capture(session, version, previous=None):
-        jev = FakeJev(lambda state, qid, q: 0.1 if qid == "replaced" else 0.9)
+        jev = FakeJev(lambda state, qid, q: 0.1 if qid == "replaced" or qid.startswith("out") else 0.9)
         distiller = FakeDistiller(lambda request: make_handoff(
             decisions=[Decision(what=f"Step {version}", why="Needed", evidence=[session.events[-1].id])]))
         result = run_pipeline(session, Judge(jev), distiller, relay_id="r" * 32, capture_version=version, previous=previous)

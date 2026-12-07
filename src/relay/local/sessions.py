@@ -88,8 +88,13 @@ class SessionStore:
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
-            if "state_json" not in {row["name"] for row in db.execute("PRAGMA table_info(captures)")}:
-                db.execute("ALTER TABLE captures ADD COLUMN state_json TEXT")  # a store from before checkpoints
+            if not _has_state_column(db):  # a store from before checkpoints
+                try:
+                    db.execute("ALTER TABLE captures ADD COLUMN state_json TEXT")
+                except sqlite3.OperationalError as error:
+                    # The hook and the MCP server start together; the other one got there first.
+                    if "duplicate column" not in str(error):
+                        raise
 
     @property
     def relay_id(self) -> str:
@@ -254,6 +259,10 @@ class SessionStore:
                 yield db
         finally:
             db.close()
+
+
+def _has_state_column(db: sqlite3.Connection) -> bool:
+    return "state_json" in {row["name"] for row in db.execute("PRAGMA table_info(captures)")}
 
 
 def _capture(row: sqlite3.Row) -> Capture:

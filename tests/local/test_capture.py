@@ -43,7 +43,7 @@ def session(tmp_path: Path, store: SessionStore, make_repo) -> Session:
 
 
 def judge(answer=None) -> Judge:
-    return Judge(FakeJev(answer or (lambda state, qid, q: 0.1 if qid == "replaced" else 0.9)))
+    return Judge(FakeJev(answer or (lambda state, qid, q: 0.1 if qid == "replaced" or qid.startswith("out") else 0.9)))
 
 
 def distiller() -> FakeDistiller:

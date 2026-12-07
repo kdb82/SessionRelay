@@ -71,8 +71,14 @@ def verify_increment(
     judge: Judge, distiller: Distiller,
 ) -> Verified:
     """`update` holds the session-wide fields and only the NEW claims; `kept` is every kept
-    event, earlier and new; `new_kept` is the part that arrived since `previous`."""
+    event, earlier and new; `new_kept` is the part that arrived since `previous`.
+
+    Earlier claims are kept as verified unless a new event overturns them: a decision that
+    was replaced, or a dead end or finding that a new event contradicts. A new claim that
+    only repeats an earlier one, verified or not, is dropped before it costs a check.
+    """
     checker = _Checker(kept, judge, distiller)
+    overturned = checker.overturned(previous.handoff, new_kept)
     lists: dict[str, list[Claim]] = {}
     confidence: dict[str, float] = {}
 
@@ -80,13 +86,18 @@ def verify_increment(
         earlier = [
             (claim, previous.claim_confidence.get(claim_key(kind, i)))
             for i, claim in enumerate(getattr(previous.handoff, list_name))
+            if (kind, i) not in overturned
         ]
-        if kind == "decision" and new_kept:
-            earlier = [(claim, support) for claim, support in earlier if checker.still_holds(claim, new_kept)]
-        added = [checker.check_with_retry(kind, claim) for claim in getattr(update, list_name)]
-        added = [a for a in added if a is not None]
-        if kind == "decision":
-            added = [a for a in added if checker.is_current(a[0])]
+        seen = {_words(claim) for claim in getattr(previous.handoff, list_name)}
+        seen |= {_words(u.claim) for u in previous.unverified if u.kind == kind}
+        added = []
+        for claim in getattr(update, list_name):
+            if _words(claim) in seen:
+                continue  # said before: nothing new to verify or add
+            seen.add(_words(claim))
+            checked = checker.check_with_retry(kind, claim)
+            if checked is not None and (kind != "decision" or checker.is_current(checked[0])):
+                added.append(checked)
         survivors = earlier + added
         lists[list_name] = [claim for claim, _ in survivors]
         confidence |= {claim_key(kind, i): support for i, (_, support) in enumerate(survivors) if support is not None}
@@ -136,6 +147,20 @@ class _Checker:
         last = max(self.position[i] for i in decision.evidence)
         return self.still_holds(decision, self.kept[last + 1:])
 
+    def overturned(self, earlier: Handoff, new_kept: list[Event]) -> set[tuple[ClaimKind, int]]:
+        """The (kind, index) of each earlier claim a new event overturned, noting each removal."""
+        if not new_kept:
+            return set()
+        gone = {("decision", i) for i, d in enumerate(earlier.decisions) if not self.still_holds(d, new_kept)}
+        others = [(kind, i, claim) for kind, name in _LISTS[1:] for i, claim in enumerate(getattr(earlier, name))]
+        answers = self.judge.outdated([_claim_text(claim) for _, _, claim in others], new_kept)
+        for (kind, i, claim), answer in zip(others, answers):
+            if answer >= REPLACED_AT:
+                gone.add((kind, i))
+                label = "dead end" if kind == "dead_end" else "finding"
+                self.diagnostics.append(f"removed a {label} a later event contradicted: {_headline(claim)}")
+        return gone
+
     def still_holds(self, decision: Decision, later: list[Event]) -> bool:
         if self.judge.replaced(decision, later) < REPLACED_AT:
             return True
@@ -151,6 +176,17 @@ class _Checker:
     def _cited(self, claim: Claim) -> list[Event]:
         ids = sorted({i for i in claim.evidence if i in self.by_id}, key=self.position.__getitem__)
         return [self.by_id[i] for i in ids]
+
+
+def _headline(claim: Claim) -> str:
+    if isinstance(claim, Decision):
+        return claim.what
+    return claim.approach if isinstance(claim, DeadEnd) else claim.fact
+
+
+def _words(claim: Claim) -> str:
+    """A claim's headline with case and spacing ignored, to spot one that was said before."""
+    return " ".join(_headline(claim).casefold().split())
 
 
 def _claim_text(claim: Claim) -> str:
