@@ -8,7 +8,8 @@ Rules (spec §7, §9; plan D4, D9, D12 to D14):
   - only the relay that first published a row may replace or remove it
   - a member signs in with a token; only the token's SHA-256 hash is stored
   - each handoff gets one embedding, built from its title, goal, summary and claims;
-    searches embed the query with the same embedder
+    a handoff too long for one embedding request is embedded in pieces and stored as their
+    mean (plan D38); searches embed the query with the same embedder
 """
 
 import hashlib
@@ -32,6 +33,9 @@ from relay.common.models import HandoffRecord, SearchResult
 from relay.service.embeddings import Embedder
 
 _FIRST_SENTENCE = re.compile(r"^(.+?[.!?])(\s|$)", re.DOTALL)
+# text-embedding-3-small accepts 8,192 tokens per input (OpenAI embeddings guide, checked
+# 2026-12-07). Pieces are kept well under it, since the estimate runs low for dense text.
+EMBEDDING_INPUT_TOKENS = 5_000
 
 
 class NotFound(Exception):
@@ -75,7 +79,8 @@ class HandoffStore:
         is. Two first publishes of one session at once are safe: the insert does nothing on
         conflict, and the loser then takes the replace path.
         """
-        embedding = self.embedder.embed([_embedding_text(record)])[0]
+        texts = _embedding_texts(record)
+        embedding = _weighted_mean(self.embedder.embed(texts), [len(text) for text in texts])
         source = record.source
         values = (
             record.owner_relay_id, record.capture_version, record.repo.remote, source.author,
@@ -289,13 +294,35 @@ def _uuid(value: str) -> uuid.UUID:
         raise NotFound(f"no handoff {value}") from error
 
 
-def _embedding_text(record: HandoffRecord) -> str:
+def _embedding_texts(record: HandoffRecord) -> list[str]:
+    """The text a handoff is found by: its title, goal, summary and each claim's headline, one
+    per line. A detailed handoff is longer than the embedding model accepts, so the lines are
+    grouped into pieces that each fit, and a single line too long for a piece is split (plan D38)."""
     h = record.handoff
-    parts = [h.title, h.goal, h.summary]
-    parts += [d.what for d in h.decisions]
-    parts += [d.approach for d in h.dead_ends]
-    parts += [f.fact for f in h.findings]
-    return "\n".join(p for p in parts if p)
+    lines = [h.title, h.goal, h.summary]
+    lines += [d.what for d in h.decisions]
+    lines += [d.approach for d in h.dead_ends]
+    lines += [f.fact for f in h.findings]
+    limit = EMBEDDING_INPUT_TOKENS * 3  # estimate_tokens counts three characters as a token
+    pieces, current = [], ""
+    for line in (line for line in lines if line):
+        for part in (line[start:start + limit] for start in range(0, len(line), limit)):
+            joined = f"{current}\n{part}" if current else part
+            if len(joined) > limit:
+                pieces.append(current)
+                current = part
+            else:
+                current = joined
+    return pieces + [current]
+
+
+def _weighted_mean(vectors: list[list[float]], weights: list[int]) -> list[float]:
+    """One vector for several pieces: their mean, each weighted by its piece's length. Search
+    ranks by cosine distance, which the mean's length does not affect."""
+    if len(vectors) == 1:
+        return vectors[0]
+    total = sum(weights)
+    return [sum(vector[i] * weight for vector, weight in zip(vectors, weights)) / total for i in range(len(vectors[0]))]
 
 
 def _search_result(row: dict[str, Any]) -> SearchResult:

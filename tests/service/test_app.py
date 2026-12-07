@@ -110,6 +110,23 @@ def test_mcp_over_http_answers(client):
     assert response.json()["result"]["serverInfo"]["name"] == "session-relay"
 
 
+def test_mcp_without_the_trailing_slash_answers_with_no_redirect(client):
+    # A redirect here is built from what the service sees, and behind the HTTPS proxy that is
+    # an http:// address: a client following it would send its token unencrypted.
+    headers = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}
+    response = client.post("/mcp", json=request, headers=headers, follow_redirects=False)
+    assert response.status_code == 200
+    assert response.json()["result"]["serverInfo"]["name"] == "session-relay"
+
+
+def test_mcp_without_the_trailing_slash_still_needs_a_token(store):
+    with TestClient(create_app(store)) as anonymous:
+        response = anonymous.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, follow_redirects=False)
+    assert response.status_code == 401
+
+
 def test_mcp_over_http_rejects_unknown_host(store):
     with TestClient(create_app(store), base_url="http://evil.example", headers=AUTH) as client:
         response = client.post("/mcp/", json={"jsonrpc": "2.0", "id": 1, "method": "ping"},

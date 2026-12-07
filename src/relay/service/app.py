@@ -149,7 +149,22 @@ def create_app(store: HandoffStore) -> FastAPI:
         return {"events": _call(store.evidence, member, handoff_id, body.event_ids)}
 
     app.mount("/mcp", mcp_with_auth)
+    app.add_middleware(_McpWithoutSlash)
     return app
+
+
+class _McpWithoutSlash:
+    """Serves `/mcp` as `/mcp/`. Left to the router, `/mcp` is answered with a redirect built
+    from what the service sees, and behind the HTTPS proxy that is an http:// address: a client
+    that followed it would send its token unencrypted (plan D39)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == "/mcp":
+            scope = {**scope, "path": "/mcp/", "raw_path": b"/mcp/"}
+        await self.app(scope, receive, send)
 
 
 def main() -> None:

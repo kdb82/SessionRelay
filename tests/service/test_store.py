@@ -1,13 +1,14 @@
 """Needs Postgres with pgvector: docker compose up -d db, then uv run pytest -m db"""
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import psycopg
 import pytest
 
-from relay.common.events import Event
+from relay.common.events import Event, estimate_tokens
 from relay.common.models import DeadEnd, Decision, FileTouched, Finding, HandoffRecord, RepoInfo, SourceInfo
-from relay.service.store import HandoffStore, Member, NameTaken, NotFound, NotOwner
+from relay.service.store import EMBEDDING_INPUT_TOKENS, HandoffStore, Member, NameTaken, NotFound, NotOwner
 from tests.fakes import FakeEmbedder, make_handoff
 from tests.service.conftest import DSN
 
@@ -214,6 +215,38 @@ def test_embedding_text_joins_title_goal_summary_and_claims(store: Scoped, embed
         findings=[Finding(fact="F", evidence=["e0001"])],
     ), [])
     assert embedder.texts == ["T\nG\nS.\nD\nX\nF"]
+
+
+def long_findings() -> list[Finding]:
+    """40 findings of 1,200 characters: 16,000 estimated tokens, twice what the embedding model takes."""
+    return [Finding(fact=f"finding {n:02d} " + "x" * 1_189, evidence=["e0001"]) for n in range(40)]
+
+
+def test_long_handoff_is_embedded_in_pieces_the_model_accepts(store: Scoped, embedder: FakeEmbedder):
+    handoff_id = store.publish(record(title="Long", findings=long_findings()), [])
+    texts = embedder.texts
+    assert len(texts) > 1 and all(estimate_tokens(text) <= EMBEDDING_INPUT_TOKENS for text in texts)
+    whole = "\n".join(["Long", "Survive network blips", "Long done. More detail follows.", "Long decision"]
+                       + [f.fact for f in long_findings()])
+    assert "\n".join(texts) == whole  # every line is embedded once, whole, in order
+    assert [r.id for r in store.search("finding 39", None, None)] == [handoff_id]
+
+
+def test_long_handoff_is_stored_as_the_length_weighted_mean_of_its_pieces(store: Scoped, embedder: FakeEmbedder):
+    handoff_id = store.publish(record(title="Long", findings=long_findings()), [])
+    texts = list(embedder.texts)
+    vectors, total = FakeEmbedder().embed(texts), sum(len(text) for text in texts)
+    expected = [sum(vector[i] * len(text) for vector, text in zip(vectors, texts)) / total for i in range(8)]
+    assert len({len(text) for text in texts}) > 1  # the pieces differ in length, so the weights matter
+    with psycopg.connect(DSN) as db:
+        stored = json.loads(db.execute("SELECT embedding::text FROM handoffs WHERE id = %s", (handoff_id,)).fetchone()[0])
+    assert stored == pytest.approx(expected, abs=1e-6)
+
+
+def test_one_line_longer_than_a_piece_is_split_and_none_of_it_dropped(store: Scoped, embedder: FakeEmbedder):
+    store.publish(record(summary="z" * 40_000), [])  # no other line of this record holds a "z"
+    assert all(estimate_tokens(text) <= EMBEDDING_INPUT_TOKENS for text in embedder.texts)
+    assert sum(text.count("z") for text in embedder.texts) == 40_000
 
 
 def test_summary_line_without_sentence_end_is_first_200_chars(store: Scoped):
