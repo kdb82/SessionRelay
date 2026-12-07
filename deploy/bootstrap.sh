@@ -52,4 +52,9 @@ CRON
 
 cd "$APP"
 relay-compose up -d --build
+
+# From here on the server keeps itself up to date: a timer deploys each commit that passes
+# the tests on GitHub (deploy/auto-update.sh). Record what is running now so it starts from there.
+git rev-parse HEAD > /opt/relay/deployed-commit
+"$APP/deploy/install-timer.sh"
 echo "Session Relay is starting at https://$RELAY_DOMAIN"

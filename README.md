@@ -154,11 +154,13 @@ export RELAY_TOKEN="relay_..."
 
 | Task | Command on the server |
 |---|---|
-| Deploy a newer version | `sudo /opt/relay/app/deploy/update.sh` |
+| Deploy now, without waiting for the timer | `sudo /opt/relay/app/deploy/update.sh` |
+| See what was deployed and when | `sudo tail -20 /var/log/relay-deploy.log` |
 | See what's running | `sudo relay-compose ps` |
 | Read the service's log | `sudo relay-compose logs service` |
 | First-boot log | `sudo cat /var/log/relay-bootstrap.log` |
 
+- **Updates deploy themselves.** Every push to `main` runs the tests on GitHub (`.github/workflows/deploy.yml`). When they pass, the `deploy` branch moves to that commit. The server checks that branch every 5 minutes and, when it has moved, rebuilds and restarts the service. If the health check doesn't answer afterwards, it puts the previous commit back and leaves the bad one alone until a newer commit arrives. Nothing on GitHub can reach the server, and no secrets are stored there.
 - **Backups:** the database is dumped nightly to `/opt/relay/backups` and kept for 7 days, and Lightsail takes a daily snapshot of the whole instance (billed at $0.05 per GB a month).
 - **Secrets:** the database password and the OpenAI key live in `/opt/relay/.env`, readable only by root. Neither is in this repository or in the CloudFormation stack.
 - **Take it down:** `aws cloudformation delete-stack --stack-name session-relay` removes the instance, its IP and the DNS record, and with them every stored handoff. Snapshots are kept and billed until you delete them.

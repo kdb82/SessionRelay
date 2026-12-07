@@ -1,0 +1,48 @@
+# Test every push. When the tests pass on main, move the "deploy" branch to that commit.
+# The hosted server watches "deploy" and updates itself (deploy/auto-update.sh), so nothing
+# here needs access to the server, and no secrets are stored in this repository's settings.
+name: Test and deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: relay
+          POSTGRES_PASSWORD: relay   # a throwaway database that exists only for this run
+          POSTGRES_DB: relay
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U relay -d relay"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv sync --frozen
+      - name: Offline tests
+        run: uv run pytest -q
+      - name: Database tests
+        run: uv run pytest -m db -q
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Mark this commit as ready to deploy
+        run: git push origin "HEAD:refs/heads/deploy"

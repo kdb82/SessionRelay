@@ -13,8 +13,8 @@ Parameters:
     Description: The Route 53 hosted zone that DomainName belongs to
   GitRef:
     Type: String
-    Default: main
-    Description: The branch or tag of the repository to deploy
+    Default: deploy
+    Description: The branch or tag to start from. "deploy" is the newest commit whose tests passed; the server then follows that branch by itself.
   RepositoryUrl:
     Type: String
     Default: https://github.com/kdb82/SessionRelay.git
