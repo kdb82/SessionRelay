@@ -343,3 +343,56 @@ def test_an_incremental_capture_with_nothing_new_still_reports_every_stage():
     assert again.mode == "incremental"
     assert list(again.record.usage["stages"]) == ["redact", "trim", "distill", "verify", "final_scan"]
     assert again.record.usage["stages"]["distill"] == {"seconds": 0.0, "jev_requests": 0, "jev_tokens": 0}
+
+
+def test_full_capture_drops_a_finding_a_later_event_contradicts():
+    stale = Finding(fact="Nothing is deployed yet", evidence=["e0001"])
+    handoff = make_handoff(findings=[stale, Finding(fact="The service is live", evidence=["e0002"])])
+
+    def answer(state, qid, q):
+        if qid.startswith("out"):
+            return 0.9 if "Nothing is deployed" in state["claims"]["c" + qid[3:]] else 0.1
+        return 0.1 if qid.startswith("rep") else 0.9
+
+    record = run_pipeline(session("nothing deployed", "deployed it"), judge(answer), FakeDistiller([handoff]),
+                          relay_id="r", capture_version=1).record
+    assert [f.fact for f in record.handoff.findings] == ["The service is live"]
+    assert record.diagnostics == ["removed a finding a later event contradicted: Nothing is deployed yet"]
+
+
+# --- unclear values the distiller composed are redacted, not a reason to fail ---------------
+
+JOINED_PATH = "tests/fixtures/claude_code/" + "-".join(["11111111", "2222", "3333", "4444", "555555555555"]) + ".jsonl"
+
+
+def test_unclear_value_the_distiller_composed_is_redacted_and_noted():
+    from relay.common.models import FileTouched
+
+    handoff = GOOD.model_copy(update={"files": [FileTouched(path=JOINED_PATH, change="created", role="fixture")]})
+    result = run_pipeline(session("saw 503s", "chose backoff"), judge(), FakeDistiller([handoff]),
+                          relay_id="r", capture_version=1)
+    assert result.failure is None
+    assert result.record.handoff.files[0].path == "[REDACTED:high_entropy].jsonl"
+    assert result.record.diagnostics == ["redacted an unclear value in record.handoff.files[0].path"]
+    assert result.record.handoff.decisions == GOOD.decisions
+
+
+def test_known_secret_format_still_blocks_even_beside_an_unclear_value():
+    leaky = make_handoff(summary=f"Key {KEY} for {JOINED_PATH}")
+    result = run_pipeline(session("a"), judge(), FakeDistiller([leaky]), relay_id="r", capture_version=1)
+    assert result.record is None
+    assert result.failure == "final scan blocked publish: record.handoff.summary: openai_key"
+
+
+def test_value_jev_cleared_in_the_events_stays_in_the_handoff():
+    token = "qX7v" + "Lp2Nw9Rt" * 4
+
+    def answer(state, qid, q):  # clears the token (questions c0, c1, ...), replaces and contradicts nothing
+        return 0.1 if qid.startswith(("c", "rep", "out")) else 0.9
+
+    handoff = make_handoff(summary=f"The request ID was {token}.")
+    result = run_pipeline(session(f"request {token} failed"), judge(answer), FakeDistiller([handoff]),
+                          relay_id="r", capture_version=1)
+    assert result.failure is None
+    assert result.record.handoff.summary == f"The request ID was {token}."
+    assert result.record.diagnostics == []

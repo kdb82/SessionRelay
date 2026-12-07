@@ -460,7 +460,7 @@ def test_same_point_sends_exact_state_and_question():
 
 def test_outdated_sends_exact_state_and_one_question_per_claim():
     fake = FakeJev(lambda state, qid, q: 0.9 if qid == "out1" else 0.2)
-    answers = Judge(fake).outdated(["Finding: 503s come from the load balancer", "Finding: the pool is too small"],
+    answers = Judge(fake).outdated([("Finding: 503s come from the load balancer", 0), ("Finding: the pool is too small", 0)],
                                    [event(7, "the load balancer was fine; the pool was the cause")])
     assert answers == [0.2, 0.9]
     assert fake.requests == [(
@@ -481,7 +481,7 @@ def test_outdated_sends_exact_state_and_one_question_per_claim():
 def test_outdated_with_nothing_to_ask_makes_no_request():
     fake = FakeJev(0.9)
     assert Judge(fake).outdated([], [event(1, "x")]) == []
-    assert Judge(fake).outdated(["Finding: f"], []) == [0.0]
+    assert Judge(fake).outdated([("Finding: f", 0)], []) == [0.0]
     assert fake.requests == []
 
 
@@ -493,7 +493,19 @@ def test_outdated_takes_the_highest_answer_across_windows_and_claim_batches():
         return 0.8 if qid == "out41" and any(e["id"] == "e0030" for e in state["later_events"]) else 0.1
 
     fake = FakeJev(answer)
-    answers = Judge(fake).outdated(claims, later)
+    answers = Judge(fake).outdated([(claim, 0) for claim in claims], later)
     assert answers[41] == 0.8 and sorted(set(answers)) == [0.1, 0.8] and len(answers) == 60
     assert len(fake.requests) > 2
     assert all(estimate_tokens(json.dumps(state)) <= MAX_QUESTION_TOKENS - 500 for state, _ in fake.requests)
+
+
+def test_outdated_shows_each_claim_only_the_events_after_its_start():
+    fake = FakeJev(0.9)
+    events = [event(n, "x") for n in range(1, 5)]
+    answers = Judge(fake).outdated([("Finding: a", 0), ("Finding: b", 2), ("Finding: c", 2), ("Finding: d", 4)], events)
+    assert answers == [0.9, 0.9, 0.9, 0.0]  # nothing came after the last one, so it is not asked about
+    assert [(sorted(questions), sorted(state["claims"]), [e["id"] for e in state["later_events"]])
+            for state, questions in fake.requests] == [
+        (["out0"], ["c0"], ["e0001", "e0002", "e0003", "e0004"]),
+        (["out1", "out2"], ["c1", "c2"], ["e0003", "e0004"]),
+    ]

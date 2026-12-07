@@ -6,14 +6,15 @@ For each decision, dead end and finding:
   3. A claim failing 1 or 2 is rewritten once from its valid cited events and checked
      again. Still failing, it moves to `unverified` (Option C). A claim with no valid
      citations at all has nothing to be rewritten from, so it goes straight to `unverified`.
-  4. Currency (Jev), decisions only: did a later event replace it? If so it is removed,
-     with no retry and no `unverified` entry, and the removal is noted in diagnostics.
-     The supported decisions are asked about together, so Jev reads the events once.
+  4. Currency (Jev): did an event after its evidence replace the decision, or show the
+     dead end or finding to be wrong or no longer true? If so it is removed, with no retry
+     and no `unverified` entry, and the removal is noted in diagnostics. The supported
+     claims are asked about together, so Jev reads the events once (plan D24, D25).
 
 A later capture of the same session uses verify_increment (plan D20): claims verified
-earlier are kept exactly as they were, with no new support check; an earlier decision is
-removed only if Jev judges that one of the new events replaced it; and only the new claims
-go through steps 1 to 4.
+earlier are kept exactly as they were, with no new support check; an earlier claim is
+removed only if Jev judges that one of the new events overturned it; and only the new
+claims go through steps 1 to 4.
 
 Jev and distiller errors are not caught here: they fail the whole capture.
 """
@@ -50,13 +51,14 @@ def verify(handoff: Handoff, kept: list[Event], judge: Judge, distiller: Distill
     updates: dict[str, list[Claim]] = {}
     confidence: dict[str, float] = {}
 
+    supported = {
+        kind: [s for s in (checker.check_with_retry(kind, claim) for claim in getattr(handoff, list_name)) if s is not None]
+        for kind, list_name in _LISTS
+    }
+    current = checker.current(supported)
     for kind, list_name in _LISTS:
-        survivors = [checker.check_with_retry(kind, claim) for claim in getattr(handoff, list_name)]
-        survivors = [s for s in survivors if s is not None]
-        if kind == "decision":
-            survivors = checker.current(survivors)
-        updates[list_name] = [claim for claim, _ in survivors]
-        confidence |= {claim_key(kind, i): support for i, (_, support) in enumerate(survivors)}
+        updates[list_name] = [claim for claim, _ in current[kind]]
+        confidence |= {claim_key(kind, i): support for i, (_, support) in enumerate(current[kind])}
 
     return Verified(
         handoff=handoff.model_copy(update=updates),
@@ -83,25 +85,27 @@ def verify_increment(
     lists: dict[str, list[Claim]] = {}
     confidence: dict[str, float] = {}
 
+    added: dict[ClaimKind, list[tuple[Claim, float]]] = {}
     for kind, list_name in _LISTS:
-        earlier = [
-            (claim, previous.claim_confidence.get(claim_key(kind, i)))
-            for i, claim in enumerate(getattr(previous.handoff, list_name))
-            if (kind, i) not in overturned
-        ]
         seen = {_words(claim) for claim in getattr(previous.handoff, list_name)}
         seen |= {_words(u.claim) for u in previous.unverified if u.kind == kind}
-        added = []
+        added[kind] = []
         for claim in getattr(update, list_name):
             if _words(claim) in seen:
                 continue  # said before: nothing new to verify or add
             seen.add(_words(claim))
             checked = checker.check_with_retry(kind, claim)
             if checked is not None:
-                added.append(checked)
-        if kind == "decision":
-            added = checker.current(added)
-        survivors = earlier + added
+                added[kind].append(checked)
+    added = checker.current(added)
+
+    for kind, list_name in _LISTS:
+        earlier = [
+            (claim, previous.claim_confidence.get(claim_key(kind, i)))
+            for i, claim in enumerate(getattr(previous.handoff, list_name))
+            if (kind, i) not in overturned
+        ]
+        survivors = earlier + added[kind]
         lists[list_name] = [claim for claim, _ in survivors]
         confidence |= {claim_key(kind, i): support for i, (_, support) in enumerate(survivors) if support is not None}
 
@@ -146,34 +150,33 @@ class _Checker:
         )
         return None
 
-    def current(self, checked: list[tuple[Decision, float]]) -> list[tuple[Decision, float]]:
-        """The supported decisions that no kept event after their evidence replaced."""
-        asks = [(decision, max(self.position[i] for i in decision.evidence) + 1) for decision, _ in checked]
-        return [pair for pair, holds in zip(checked, self._hold(asks, self.kept)) if holds]
+    def current(self, checked: dict[ClaimKind, list[tuple[Claim, float]]]) -> dict[ClaimKind, list[tuple[Claim, float]]]:
+        """The supported claims that no kept event after their evidence overturned."""
+        asks = [
+            (kind, i, claim, max(self.position[e] for e in claim.evidence) + 1)
+            for kind, _ in _LISTS for i, (claim, _) in enumerate(checked[kind])
+        ]
+        gone = self._overturned(asks, self.kept)
+        return {kind: [pair for i, pair in enumerate(pairs) if (kind, i) not in gone] for kind, pairs in checked.items()}
 
     def overturned(self, earlier: Handoff, new_kept: list[Event]) -> set[tuple[ClaimKind, int]]:
         """The (kind, index) of each earlier claim a new event overturned, noting each removal."""
-        if not new_kept:
-            return set()
-        holds = self._hold([(decision, 0) for decision in earlier.decisions], new_kept)
-        gone: set[tuple[ClaimKind, int]] = {("decision", i) for i, held in enumerate(holds) if not held}
-        others = [(kind, i, claim) for kind, name in _LISTS[1:] for i, claim in enumerate(getattr(earlier, name))]
-        answers = self.judge.outdated([_claim_text(claim) for _, _, claim in others], new_kept)
-        for (kind, i, claim), answer in zip(others, answers):
+        asks = [(kind, i, claim, 0) for kind, name in _LISTS for i, claim in enumerate(getattr(earlier, name))]
+        return self._overturned(asks, new_kept)
+
+    def _overturned(self, asks: list[tuple[ClaimKind, int, Claim, int]], events: list[Event]) -> set[tuple[ClaimKind, int]]:
+        """The (kind, index) of each claim that `events[start:]` overturned, noting each removal:
+        a decision that was replaced, or a dead end or finding that was contradicted."""
+        decisions = [ask for ask in asks if ask[0] == "decision"]
+        others = [ask for ask in asks if ask[0] != "decision"]
+        answers = self.judge.replaced([(claim, start) for _, _, claim, start in decisions], events)
+        answers += self.judge.outdated([(_claim_text(claim), start) for _, _, claim, start in others], events)
+        gone: set[tuple[ClaimKind, int]] = set()
+        for (kind, i, claim, _), answer in zip(decisions + others, answers):
             if answer >= REPLACED_AT:
                 gone.add((kind, i))
-                label = "dead end" if kind == "dead_end" else "finding"
-                self.diagnostics.append(f"removed a {label} a later event contradicted: {_headline(claim)}")
+                self.diagnostics.append(_REMOVED[kind] + _headline(claim))
         return gone
-
-    def _hold(self, asks: list[tuple[Decision, int]], events: list[Event]) -> list[bool]:
-        """Whether each decision still holds after `events[start:]`, noting each one that does not."""
-        holds = [answer < REPLACED_AT for answer in self.judge.replaced(asks, events)]
-        self.diagnostics += [
-            f"removed a decision a later event replaced: {decision.what}"
-            for (decision, _), held in zip(asks, holds) if not held
-        ]
-        return holds
 
     def _check(self, claim: Claim) -> float | _Failure:
         if not claim.evidence or any(i not in self.by_id for i in claim.evidence):
@@ -184,6 +187,13 @@ class _Checker:
     def _cited(self, claim: Claim) -> list[Event]:
         ids = sorted({i for i in claim.evidence if i in self.by_id}, key=self.position.__getitem__)
         return [self.by_id[i] for i in ids]
+
+
+_REMOVED: dict[ClaimKind, str] = {
+    "decision": "removed a decision a later event replaced: ",
+    "dead_end": "removed a dead end a later event contradicted: ",
+    "finding": "removed a finding a later event contradicted: ",
+}
 
 
 def _headline(claim: Claim) -> str:

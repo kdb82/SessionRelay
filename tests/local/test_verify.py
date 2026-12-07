@@ -339,3 +339,82 @@ def test_new_decisions_are_checked_together_against_the_events_after_their_evide
 def test_earlier_finding_contradicted_exactly_at_the_threshold_is_removed():
     result = verify_increment(previous_record(), make_handoff(), KEPT, NEW_KEPT, jev(outdated=REPLACED_AT), FakeDistiller([]))
     assert result.handoff.findings == [] and result.handoff.dead_ends == []
+
+
+# --- findings and dead ends a later event contradicts, in any capture -------------------
+
+def claim_requests(calls: list) -> list[tuple[list[str], list[str]]]:
+    """For each "is it still true" request: the claims asked about, and the later events shown."""
+    states = {id(state): state for _, state in calls if "claims" in state}
+    return [(sorted(s["claims"].values()), [e["id"] for e in s["later_events"]]) for s in states.values()]
+
+
+CRON = DeadEnd(approach="Cron retry", why_dropped="Too slow", evidence=["e0003"])
+CRON_TEXT = "Tried and dropped: Cron retry. Why it was dropped: Too slow"
+
+
+def test_finding_a_later_event_contradicts_is_removed_in_a_full_capture():
+    stale = Finding(fact="Nothing is deployed yet", evidence=["e0002"])
+    fresh = Finding(fact="The service answers on port 443", evidence=["e0007"])
+    result = verify(make_handoff(findings=[stale, fresh], dead_ends=[CRON]), KEPT,
+                    outdated_jev({"Nothing is deployed yet"}), FakeDistiller([]))
+    assert result.handoff.findings == [fresh] and result.handoff.dead_ends == [CRON]
+    assert result.unverified == []  # removed, like a replaced decision: not offered as unverified
+    assert result.diagnostics == ["removed a finding a later event contradicted: Nothing is deployed yet"]
+    assert result.claim_confidence == {"dead_end:0": 0.9, "finding:0": 0.9}
+
+
+def test_dead_end_a_later_event_revives_is_removed_in_a_full_capture():
+    result = verify(make_handoff(dead_ends=[CRON], findings=[OLD_FINDING]), KEPT, outdated_jev({"Cron retry"}), FakeDistiller([]))
+    assert result.handoff.dead_ends == [] and result.handoff.findings == [OLD_FINDING]
+    assert result.diagnostics == ["removed a dead end a later event contradicted: Cron retry"]
+
+
+def test_contradiction_exactly_at_the_threshold_removes_the_claim_in_a_full_capture():
+    result = verify(make_handoff(findings=[OLD_FINDING]), KEPT, jev(outdated=REPLACED_AT), FakeDistiller([]))
+    assert result.handoff.findings == []
+
+
+def test_findings_and_dead_ends_share_requests_and_see_only_events_after_their_evidence():
+    calls: list = []
+    handoff = make_handoff(
+        dead_ends=[CRON],
+        findings=[Finding(fact="503 under load", evidence=["e0001", "e0003"]),
+                  Finding(fact="The pool is small", evidence=["e0006"]),
+                  Finding(fact="The last word", evidence=["e0008"])],  # nothing after it: not asked about
+    )
+    result = verify(handoff, KEPT, outdated_jev(set(), calls), FakeDistiller([]))
+    assert claim_requests(calls) == [
+        (["Finding: 503 under load", CRON_TEXT], ["e0004", "e0005", "e0006", "e0007", "e0008"]),
+        (["Finding: The pool is small"], ["e0007", "e0008"]),
+    ]
+    assert result.handoff == handoff and result.diagnostics == []
+
+
+def test_claim_that_failed_support_is_not_checked_for_contradiction():
+    calls: list = []
+
+    def answer(state, qid, question):
+        calls.append((qid, state))
+        if qid == "supported":
+            return 0.2 if "Weak" in state["claim"] else 0.9
+        return 0.1
+    findings = [Finding(fact="Weak", evidence=["e0002"]), Finding(fact="Solid", evidence=["e0002"])]
+    verify(make_handoff(findings=findings), KEPT, Judge(FakeJev(answer)), FakeDistiller([make_handoff()]))
+    assert [claims for claims, _ in claim_requests(calls)] == [["Finding: Solid"]]
+
+
+def test_new_findings_in_a_later_capture_are_checked_against_the_events_after_their_evidence():
+    calls: list = []
+    jitter = Finding(fact="Jitter spreads retries", evidence=["e0006"])
+    port = Finding(fact="Port 80 is closed", evidence=["e0007"])
+    result = verify_increment(previous_record(), make_handoff(findings=[jitter, port]), KEPT, NEW_KEPT,
+                              outdated_jev({"Port 80 is closed"}, calls), FakeDistiller([]))
+    assert claim_requests(calls) == [
+        (["Finding: 503 under load", CRON_TEXT], ["e0006", "e0007", "e0008"]),  # earlier claims, against the new events
+        (["Finding: Jitter spreads retries"], ["e0007", "e0008"]),
+        (["Finding: Port 80 is closed"], ["e0008"]),
+    ]
+    assert result.handoff.findings == [OLD_FINDING, jitter]
+    assert result.diagnostics == ["removed a finding a later event contradicted: Port 80 is closed"]
+    assert result.claim_confidence == {"decision:0": 0.95, "dead_end:0": 0.85, "finding:0": 0.75, "finding:1": 0.9}

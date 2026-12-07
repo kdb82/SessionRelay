@@ -11,6 +11,13 @@ redact(events, judge, known)
   Jev's verdicts come back keyed by the token's SHA-256, never the token. A later capture
   of the same session passes them in as `known`, and those tokens are not asked about again.
 
+redact_record(record, clearance)
+  The distiller writes the handoff from redacted events, but it can still put together a
+  value nobody judged, such as a file path joined from harmless pieces. Every unclear
+  value in the record that Jev did not clear is replaced with a marker, with no Jev
+  call: when unsure, redact. Known secret formats are left alone, so the final scan
+  still stops them (plan D26).
+
 final_scan(record, evidence, clearance)
   Reruns the rules over everything about to be published, with no Jev call. A hit
   passes only if Jev cleared that exact token, or it is a value code wrote (commit
@@ -75,10 +82,30 @@ def redact(events: list[Event], judge: Judge, known: dict[str, bool] | None = No
     return RedactionResult(events=redacted, clearance=frozenset(cleared), verdicts=verdicts)
 
 
+def redact_record(record: HandoffRecord, clearance: frozenset[str]) -> tuple[HandoffRecord, list[str]]:
+    """The record with its uncleared unclear values replaced, and the name of each field changed."""
+    allowed = _allowed(record, clearance)
+    changed: list[str] = []
+
+    def clean(value: Any, path: str) -> Any:
+        if isinstance(value, dict):
+            return {key: clean(item, f"{path}.{key}") for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean(item, f"{path}[{index}]") for index, item in enumerate(value)]
+        if not isinstance(value, str):
+            return value
+        unclear = [h for h in find_hits(value) if not h.certain and value[h.start:h.end] not in allowed]
+        if not unclear:
+            return value
+        changed.append(path)
+        return _replace(value, unclear, set())
+
+    cleaned = clean(record.model_dump(mode="json"), "record")
+    return HandoffRecord.model_validate(cleaned), changed
+
+
 def final_scan(record: HandoffRecord, evidence: list[Event], clearance: frozenset[str]) -> list[str]:
-    allowed = set(clearance) | {
-        value for value in (record.repo.commit, record.source.session_id, record.owner_relay_id) if value
-    }
+    allowed = _allowed(record, clearance)
     reasons: list[str] = []
     for field, text in _strings(record.model_dump(mode="json"), "record"):
         reasons += _problems(field, text, allowed)
@@ -90,6 +117,13 @@ def final_scan(record: HandoffRecord, evidence: list[Event], clearance: frozense
 
 
 # --- private -------------------------------------------------------------------
+
+def _allowed(record: HandoffRecord, clearance: frozenset[str]) -> set[str]:
+    """Values that may be published as they are: what Jev cleared, and what code wrote."""
+    return set(clearance) | {
+        value for value in (record.repo.commit, record.source.session_id, record.owner_relay_id) if value
+    }
+
 
 def _digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()

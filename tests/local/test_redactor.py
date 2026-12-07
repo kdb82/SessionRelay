@@ -8,7 +8,7 @@ from relay.common.events import Event
 from relay.common.models import Decision, Handoff, HandoffRecord, RepoInfo, SourceInfo
 from relay.local.jev import JevError
 from relay.local.judge import SECRET_CLEAR_BELOW, Judge
-from relay.local.redaction import final_scan, redact
+from relay.local.redaction import final_scan, redact, redact_record
 from relay.local.redaction.rules import mask
 from tests.fakes import FakeJev
 
@@ -319,3 +319,47 @@ def test_jev_failure_records_no_verdicts():
 
     result = redact([ev(1, f"id {RANDOM}")], Judge(FakeJev(fail)))
     assert result.verdicts == {} and RANDOM not in result.events[0].text
+
+
+# --- redact_record: unclear values the distiller wrote into the handoff --------------------
+
+# A path the distiller put together from pieces that were harmless one by one.
+JOINED_PATH = "tests/fixtures/claude_code/" + "-".join(["11111111", "2222", "3333", "4444", "555555555555"]) + ".jsonl"
+
+
+def test_redact_record_replaces_an_unclear_value_and_names_its_field():
+    cleaned, fields = redact_record(record(summary=f"see {RANDOM} for details"), frozenset())
+    assert cleaned.handoff.summary == "see [REDACTED:high_entropy] for details"
+    assert fields == ["record.handoff.summary"]
+    assert final_scan(cleaned, [], frozenset()) == []
+
+
+def test_redact_record_keeps_what_jev_cleared_and_what_code_wrote():
+    original = record(summary=f"session {RANDOM}")
+    cleaned, fields = redact_record(original, frozenset({RANDOM}))
+    assert (cleaned, fields) == (original, [])  # the commit, session ID and relay ID stay too
+
+
+def test_redact_record_leaves_a_known_secret_format_for_the_final_scan_to_block():
+    cleaned, fields = redact_record(record(summary=f"key {KEY} near {RANDOM}"), frozenset())
+    assert cleaned.handoff.summary == f"key {KEY} near [REDACTED:high_entropy]"
+    assert fields == ["record.handoff.summary"]
+    assert final_scan(cleaned, [], frozenset()) == ["record.handoff.summary: openai_key"]
+
+
+def test_redact_record_reaches_list_items_and_names_each_field_once():
+    from relay.common.models import FileTouched
+
+    original = record(summary=f"{RANDOM} and again {RANDOM}")
+    files = [FileTouched(path="src/a.py", change="edited", role="r"), FileTouched(path=JOINED_PATH, change="created", role="r")]
+    original = original.model_copy(update={"handoff": original.handoff.model_copy(update={"files": files})})
+    cleaned, fields = redact_record(original, frozenset())
+    assert [f.path for f in cleaned.handoff.files] == ["src/a.py", "[REDACTED:high_entropy].jsonl"]
+    assert cleaned.handoff.summary == "[REDACTED:high_entropy] and again [REDACTED:high_entropy]"
+    assert fields == ["record.handoff.summary", "record.handoff.files[1].path"]
+
+
+def test_redact_record_replaces_an_assigned_value():
+    cleaned, fields = redact_record(record(summary=f"set password = {PASSWORD} in the config"), frozenset())
+    assert cleaned.handoff.summary == "set password = [REDACTED:assigned_secret] in the config"
+    assert fields == ["record.handoff.summary"]

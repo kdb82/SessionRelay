@@ -1,6 +1,6 @@
 """One capture, start to finish (spec §4):
 
-    redact -> Jev trim -> distill -> verify -> build the record -> final scan
+    redact -> Jev trim -> distill -> verify -> build the record -> redact it -> final scan
 
 Returns either a record ready to publish (with its redacted evidence) or a reason
 it failed. Nothing is published here; capture.py decides where the result goes.
@@ -29,7 +29,7 @@ from relay.local.distill.base import Distiller, DistillError, Usage
 from relay.local.distill.session import distill_increment, distill_session
 from relay.local.jev import Jev, JevError
 from relay.local.judge import Judge
-from relay.local.redaction import final_scan, redact
+from relay.local.redaction import final_scan, redact, redact_record
 from relay.local.redaction.rules import find_hits, hide_home, redaction_marker
 from relay.local.verify import Verified, verify_increment
 from relay.local.verify import verify as verify_claims
@@ -147,6 +147,9 @@ def _run(
     )
 
     with meter.stage("final_scan"):
+        # The distiller can compose a value nobody judged; such a value is redacted, not a failure.
+        record, redacted = redact_record(record, redaction.clearance)
+        record.diagnostics += [f"redacted an unclear value in {field}" for field in redacted]
         problems = final_scan(record, kept, redaction.clearance)
     # Added after the scan so the scan's own time is in it: numbers and fixed names, written by code.
     record.usage["stages"] = meter.stages
