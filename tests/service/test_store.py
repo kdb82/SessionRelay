@@ -1,6 +1,5 @@
 """Needs Postgres with pgvector: docker compose up -d db, then uv run pytest -m db"""
 
-import os
 from datetime import UTC, datetime, timedelta
 
 import psycopg
@@ -10,25 +9,16 @@ from relay.common.events import Event
 from relay.common.models import DeadEnd, Decision, FileTouched, Finding, HandoffRecord, RepoInfo, SourceInfo
 from relay.service.store import HandoffStore, Member, NameTaken, NotFound, NotOwner
 from tests.fakes import FakeEmbedder, make_handoff
+from tests.service.conftest import DSN
 
 pytestmark = pytest.mark.db
 
-# A separate database: these tests drop and recreate tables, so they must never touch the service's data.
-ADMIN_DSN = os.environ.get("RELAY_TEST_ADMIN_URL", "postgresql://relay:relay@localhost:5432/relay")
-DSN = os.environ.get("RELAY_TEST_DATABASE_URL", "postgresql://relay:relay@localhost:5432/relay_test")
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
 
 
 @pytest.fixture
 def embedder() -> FakeEmbedder:
     return FakeEmbedder()
-
-
-@pytest.fixture(scope="session", autouse=True)
-def test_database():
-    with psycopg.connect(ADMIN_DSN, autocommit=True) as db:
-        if not db.execute("SELECT 1 FROM pg_database WHERE datname = 'relay_test'").fetchone():
-            db.execute("CREATE DATABASE relay_test")
 
 
 class Scoped:
@@ -54,7 +44,7 @@ class Scoped:
 
 
 @pytest.fixture
-def raw(embedder: FakeEmbedder) -> HandoffStore:
+def raw(embedder: FakeEmbedder, test_database: str) -> HandoffStore:
     with psycopg.connect(DSN, autocommit=True) as db:
         db.execute("DROP TABLE IF EXISTS evidence_events, handoff_files, handoffs, members, teams CASCADE")
     store = HandoffStore(DSN, embedder)
@@ -366,7 +356,7 @@ def test_handoffs_without_a_team_are_invisible(raw: HandoffStore, store: Scoped)
         store.get(handoff_id)
 
 
-def test_init_schema_upgrades_a_pre_teams_database(embedder: FakeEmbedder):
+def test_init_schema_upgrades_a_pre_teams_database(embedder: FakeEmbedder, test_database: str):
     with psycopg.connect(DSN, autocommit=True) as db:
         db.execute("DROP TABLE IF EXISTS evidence_events, handoff_files, handoffs, members, teams CASCADE")
         db.execute("""CREATE TABLE handoffs (id uuid PRIMARY KEY, tool text NOT NULL, session_id text NOT NULL,

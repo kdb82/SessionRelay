@@ -1,4 +1,3 @@
-import os
 
 import psycopg
 import pytest
@@ -151,8 +150,8 @@ def test_main_builds_the_store_from_database_url_without_an_embedder(capsys, mon
 
 
 @pytest.mark.db
-def test_against_the_real_store(capsys):
-    dsn = os.environ.get("RELAY_TEST_DATABASE_URL", "postgresql://relay:relay@localhost:5432/relay_test")
+def test_against_the_real_store(capsys, test_database: str):
+    dsn = test_database
     with psycopg.connect(dsn, autocommit=True) as db:
         db.execute("DROP TABLE IF EXISTS evidence_events, handoff_files, handoffs, members, teams CASCADE")
     real = HandoffStore(dsn, FakeEmbedder())
