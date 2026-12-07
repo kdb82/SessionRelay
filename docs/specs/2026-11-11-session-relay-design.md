@@ -1,7 +1,7 @@
 # Session Relay: Design
 
 **Date:** 2026-11-11
-**Status:** Draft for approval
+**Status:** Built. Lines marked "Changed 2026-12-07" were revised by the user after measuring real captures; the plan (`docs/plans/2026-12-01-session-relay.md`) records each as a numbered decision.
 
 ## 1. Intent
 
@@ -30,7 +30,7 @@ The tool must not be locked into one vendor. It captures sessions from **Claude 
 1. **Sharing a secret.** API keys, tokens, passwords, private keys or credential-file contents reaching the shared service, OpenAI or TypeSafe.
 2. **Sharing wrong context.** A teammate's agent acting on a decision, finding or reason the session doesn't actually support, or that a later part of the session replaced.
 
-When a design tradeoff touches one of these, it resolves toward the anti-goal: redact when unsure, and leave out unverified claims by default.
+When a design tradeoff touches one of these, it resolves toward the anti-goal: redact when unsure, and never present an unverified claim as verified. *Changed 2026-12-07 (plan D30): unverified claims are no longer left out by default. They are returned in their own list, and every claim says whether it is verified.*
 
 ## 3. Decisions made
 
@@ -43,12 +43,12 @@ These were decided in conversation and are not open to the builder.
 | Jev | Used for judgments only, never for writing text: trimming the transcript, judging redaction candidates, checking claims, and checking whether decisions are still current. |
 | Embeddings | Exactly one embedding model across the whole system, run only by the shared service, both when handoffs are saved and when searches arrive. Default: OpenAI embeddings. |
 | Handoff schema | The fields in §6, all of them. |
-| Who reads handoffs | Agents, not people. Format favors precision and brevity over readability. |
+| Who reads handoffs | Agents, not people. Format favors precision and detail over readability. *Changed 2026-12-07 (plan D32): detail replaced brevity, so the reading agent gets most of the session's context; verification labels what to trust.* |
 | Reference material | Everything returned to an agent is labeled as reference material, not instructions (§9). |
 | Capture modes | Every session starts in `manual`. It switches to `auto` only when the agent in that session is told to. |
 | Capture interface | MCP tools, not a skill or a user-facing CLI. A small internal `relay-hook` script exists only because hooks run shell commands. |
 | Components | A **local relay** (an MCP server on each person's machine) and a **shared service** (Postgres + pgvector, embedding, and MCP over HTTP). Docker Compose for v1, cloud later. |
-| Failed claims | "Option C": retry once, then move the claim to an `unverified` list that agents get only when they explicitly ask. |
+| Failed claims | "Option C": retry once, then move the claim to an `unverified` list. *Changed 2026-12-07 (plan D30): agents get that list by default, each claim labelled `"verified": false` with its reason, and can leave it out with `include_unverified=false`.* |
 | Stack | Python. |
 
 ## 4. Architecture
@@ -118,6 +118,7 @@ class Distiller(Protocol):
 
 - Each implementation uses its provider's native structured output with the Pydantic schema.
 - **Chunking:** if the kept events fit within `max_input_tokens` (with headroom), distill in one pass. Otherwise distill each chunk into a partial handoff, then make a merge call (through the same `distill` method) whose input is the partial handoffs. Event IDs must survive the merge.
+  - *Changed 2026-12-07 (plan D31, D37):* there is no merge call over the claims, because it condensed them and lost specific facts. Each chunk is distilled on its own, all at the same time; code joins their decisions, dead ends and findings as written; one last call writes only the session-wide fields (title, goal, status, summary, next step, open tasks and questions) from the chunks' own.
 - The distiller is told to report the **final state** of the session: when a later event replaces an earlier decision, the earlier one becomes a dead end or is left out.
 - Every decision, dead end and finding must cite event IDs.
 
@@ -128,6 +129,7 @@ class Distiller(Protocol):
 3. **Currency check (Jev):** for each decision, ask whether any later event in the session replaced it.
 4. **Failure policy (Option C):** a claim that fails step 1 or 2 is sent back to the distiller once, rewritten from its cited events, and checked again. If it still fails, it moves to `unverified`.
    - *Claude's call:* a decision that fails the **currency** check (step 3) skips the retry and is not moved to `unverified`, because rewriting it from its own citations can't make it current, and keeping a replaced decision is exactly what anti-goal 2 rules out. It is removed, and the removal is noted in the record's diagnostics. The decision that replaced it should already be in the handoff.
+   - *Changed 2026-12-07 (plan D25, D33):* findings and dead ends are checked against later events too, and a claim a later event overturned is not dropped. It leaves the verified handoff and is kept in `unverified` with the reason `replaced` or `outdated`.
 5. Each surviving claim stores its support probability in the record.
 
 ### 5.6 Final scan and publish
@@ -189,7 +191,7 @@ class Handoff(BaseModel):          # written by the distiller
 class HandoffRecord(BaseModel):    # written by code
     schema_version: int
     handoff: Handoff               # verified claims only
-    unverified: list[...]          # claims that failed verification after one retry
+    unverified: list[...]          # claims that failed verification after one retry, or that a later event overturned
     claim_confidence: dict[str, float]
     repo: RepoInfo                 # remote, branch, commit, captured_at
     source: SourceInfo             # tool, session_id, session model(s), author, start/end
@@ -221,7 +223,7 @@ Keep the schema to features both providers' structured output accept: strings, l
 | `relay_publish(session_id)` | Publishes a local-only handoff. |
 | `relay_unpublish(session_id)` | Removes a handoff from the shared service. |
 | `search_handoffs(query?, files?, repo?, limit)` | Returns title, goal, status, a one-line summary, author, date and score. Combines meaning-based search with exact file and repo filters. |
-| `get_handoff(id, include_unverified=False)` | Returns the full verified handoff, plus a freshness note: how many of its files changed between the recorded commit and the current checkout (computed locally with git when the repo matches). |
+| `get_handoff(id, include_unverified=True)` | *Changed 2026-12-07 (plan D30): the default was `False`.* Returns the full handoff with every decision, dead end and finding labelled verified or not, plus a freshness note: how many of its files changed between the recorded commit and the current checkout (computed locally with git when the repo matches). |
 | `get_evidence(handoff_id, event_ids)` | Returns the redacted, length-capped transcript excerpts behind a claim. |
 
 Tool descriptions are the main way agents learn when to use each tool. They need deliberate writing and testing.
@@ -265,7 +267,7 @@ Tool descriptions are the main way agents learn when to use each tool. They need
 
 ## 13. Later (not v1)
 
-- Cloud hosting of the shared service, with authentication.
+- Cloud hosting of the shared service, with authentication. *Built 2026-12-06 (plan Phase 7, D12 to D17): teams, member tokens and one Lightsail instance.*
 - Browser surfaces: capture inside cloud sandboxes, and agents connecting to the hosted MCP endpoint.
 - A merged per-workstream view across several sessions.
 - More adapters beyond Claude Code and Codex.

@@ -36,7 +36,7 @@ One Python package, `relay`, in three parts, plus the scripts that host it:
 Every design choice resolves toward these:
 
 1. **Never share a secret.** Nothing leaves the machine before redaction. When unsure, redact: a value in the handoff that nobody judged is replaced. A final scan blocks the publish if a known secret format or an email address is still there.
-2. **Never share wrong context.** A claim the session doesn't support, or that a later event replaced or contradicted, must not reach a verified handoff. When unsure, leave it out.
+2. **Never share wrong context.** A claim the session doesn't support, or that a later event replaced or contradicted, must not reach a verified handoff. When unsure, keep it out of the verified claims: it is returned in the `unverified` list, labelled with the reason, so the reader gets the detail and knows what to trust.
 
 ## Module design rules
 
